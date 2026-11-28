@@ -39,6 +39,7 @@ Coverage columns added 2026-11-26. New rows include C lines %, C branches %, Rus
 | 2026-11-27 13:13 | `778d9f4` | 28 pass | clean | RED | n/a | 46/49 | 76.4% | 65.3% | 80.6% | 67.8% | PR #47 merged Nov 27: Switch GNU patch tarball fetch from ftp.gnu.org to ftpmirror.gnu.org |
 | 2026-11-27 21:13 | `4f55fa5` | 28 pass | clean | 47/49 | n/a | 46/49 | 76.4% | 65.3% | 80.6% | 67.8% | PR #50 merged Nov 27: Make the reverse-delete unit test capture only its own output |
 | 2026-11-28 14:56 | `ebd0f27` | 31 pass | clean | 47/49 | n/a | 47/49 | 76.4% | 65.3% | 80.9% | 68.2% | PR #52 merged Nov 28: Create, follow and back up symlinks like GNU patch so the GNU symlinks script passes |
+| 2026-11-28 15:03 | `91e6036` | 32 pass | clean | 47/49 | n/a | 47/49 | 76.4% | 65.3% | 80.9% | 68.1% | PR #53 merged Nov 28: Do not hang on huge null-range hunk offsets (CVE-2026-56289 / GNU patch 2.8) |
 
 ## Upstream C bugs fixed
 
