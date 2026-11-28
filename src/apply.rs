@@ -170,9 +170,10 @@ pub fn locate_hunk(
     let mut max_neg_offset = first_guess - min_where;
     let max_offset = max_pos_offset.max(max_neg_offset);
 
-    if pat_lines == 0 {
-        return Some(first_guess);
-    }
+    // A zero-length pattern is not an instant match at first_guess. That
+    // shortcut spins on a huge offset (CVE-2026-56289). The search below
+    // still matches an empty pattern, and it starts near the end of the file
+    // when the guess is past the input.
     if first_guess <= max_neg_offset {
         max_neg_offset = first_guess - 1;
     }
@@ -727,5 +728,17 @@ mod tests {
         let found = locate_hunk(hunk, &lines, 1, &mut offset, 0, false);
         assert_eq!(found, Some(2));
         assert_eq!(offset, 1);
+    }
+
+    #[test]
+    fn null_range_with_huge_offset_lands_at_end() {
+        let parsed =
+            parse_patch(b"--- f\n+++ f\n@@ -999999999999,0 +999999999999,1 @@\n+x\n").unwrap();
+        let hunk = &parsed.files[0].hunks[0];
+        let lines = split_file(b"a\nb\n");
+        let mut offset = 0i64;
+        let found = locate_hunk(hunk, &lines, 0, &mut offset, 0, false);
+        assert_eq!(found, Some(3));
+        assert_eq!(offset, -999999999997);
     }
 }
