@@ -262,7 +262,7 @@ fn parse_one(
     lines: &[SrcLine],
     start: usize,
     mut need_header: bool,
-    force_normal: bool,
+    _force_normal: bool,
     force_ed: bool,
     binary: bool,
 ) -> Result<(Option<FilePatch>, usize), String> {
@@ -454,22 +454,9 @@ fn parse_one(
             }
         }
         if !need_header && is_normal_command(trimmed.as_bytes()) {
-            // Look ahead a little: `<` / `>` means normal, a lone `.` means ed.
-            if force_ed && looks_ed_body(lines, index) {
-                strip_cr = line_has_cr(line);
-                kind = Some(DiffKind::Ed);
-                break;
-            }
-            if !force_ed && looks_normal_body(lines, index) {
-                strip_cr = line_has_cr(line);
-                kind = Some(DiffKind::Normal);
-                break;
-            }
-            if looks_ed_body(lines, index) && !force_normal {
-                strip_cr = line_has_cr(line);
-                kind = Some(DiffKind::Ed);
-                break;
-            }
+            // `3d2` is a normal command, not an ed command letter. A later
+            // lone `.` must not select ed (GNU `first_ed_command_letter`).
+            // Real ed commands are recognized below.
             if looks_normal_body(lines, index) {
                 strip_cr = line_has_cr(line);
                 kind = Some(DiffKind::Normal);
@@ -2132,5 +2119,15 @@ mod tests {
     fn prose_is_only_garbage() {
         let parsed = parse_patch(b"hello\n").unwrap();
         assert!(parsed.only_garbage);
+    }
+
+    #[test]
+    fn normal_command_then_dot_is_garbage() {
+        let parsed = parse_patch(b"3d2\n.\n").unwrap();
+        assert!(parsed.files.is_empty());
+        assert!(parsed.only_garbage);
+        let forced = parse_patch_ex(b"3d2\n.\n", false, false, true, false).unwrap();
+        assert!(forced.files.is_empty());
+        assert!(forced.only_garbage);
     }
 }
