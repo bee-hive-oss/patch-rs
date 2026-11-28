@@ -15,6 +15,7 @@ use crate::diff::{self, DiffKind, FilePatch, Hunk, strip_name};
 use crate::merge;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, IsTerminal, Read, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -276,6 +277,11 @@ impl<'a> Engine<'a> {
             self.somefailed = true;
         }
         let outname = self.out_name(file, &names, &pick, reverse);
+        if self.refuse_unsafe_path(&pick, &outname) {
+            self.somefailed = true;
+            self.seen_file = true;
+            return Ok(());
+        }
         if file.git
             && !pick.skip
             && self.opt.output.is_none()
@@ -454,6 +460,25 @@ impl<'a> Engine<'a> {
         } else {
             pick.name.clone()
         }
+    }
+
+    /// GNU prints this instead of "patching file" when `safe.c` hits `ELOOP` or
+    /// `EXDEV`. Naming the input on the command line sets `unsafe` and skips it.
+    fn refuse_unsafe_path(&mut self, pick: &Pick, outname: &Option<String>) -> bool {
+        if pick.skip || self.opt.original.is_some() {
+            return false;
+        }
+        let Some(out) = outname else {
+            return false;
+        };
+        if crate::safe::allows_output(out) {
+            return false;
+        }
+        self.say(&format!(
+            "Invalid file name {} -- skipping patch\n",
+            self.opt.quote(out)
+        ));
+        true
     }
 
     fn say_patching(
@@ -984,6 +1009,11 @@ impl Engine<'_> {
     ) -> Result<Applied, String> {
         let cli_reverse = self.opt.reverse;
         let mut hunks = file.hunks.clone();
+        if patch_file_type(file) == S_IFLNK {
+            for hunk in &mut hunks {
+                strip_symlink_hunk_newlines(hunk);
+            }
+        }
         if reverse {
             for hunk in &mut hunks {
                 hunk.swap();
@@ -1284,15 +1314,7 @@ impl Engine<'_> {
             }
             return Ok(());
         }
-        let mode = if info.exists || set_mode {
-            Some(if set_mode {
-                new_mode & 0o7777
-            } else {
-                info.mode
-            })
-        } else {
-            None
-        };
+        let mode = output_mode(file, info, applied);
         let previous = file_ids(out, self.opt.follow_symlinks);
         // A git diff that edits an existing file keeps the old bytes readable
         // until a later patch in the series needs this output inode.
@@ -1787,6 +1809,9 @@ impl Engine<'_> {
     }
 
     fn place(&mut self, path: &Path, data: &[u8], mode: Option<u32>) -> Result<(), io::Error> {
+        if mode.is_some_and(|bits| bits & S_IFMT == S_IFLNK) {
+            return self.place_symlink(path, data);
+        }
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
             && !parent.exists()
@@ -1815,6 +1840,29 @@ impl Engine<'_> {
             let _ = fs::remove_file(&tmp);
             return Err(err);
         }
+        if let Err(err) = fs::rename(&tmp, path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Write a git mode-120000 result as a real symlink. The link text is the
+    /// hunk output, including a missing trailing newline.
+    fn place_symlink(&mut self, path: &Path, data: &[u8]) -> Result<(), io::Error> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+            && !parent.exists()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        self.tmp_seq += 1;
+        let tmp_name = format!(".patch-rs-{}-{}", std::process::id(), self.tmp_seq);
+        let tmp = match path.file_name() {
+            Some(_) => path.with_file_name(tmp_name),
+            None => PathBuf::from(tmp_name),
+        };
+        std::os::unix::fs::symlink(std::ffi::OsStr::from_bytes(data), &tmp)?;
         if let Err(err) = fs::rename(&tmp, path) {
             let _ = fs::remove_file(&tmp);
             return Err(err);
@@ -1990,9 +2038,9 @@ fn set_mtime(path: &Path, sec: i64, nsec: u32) -> io::Result<()> {
     if sec < 0 {
         return Err(io::Error::other("time out of range"));
     }
-    let when = UNIX_EPOCH.checked_add(Duration::new(sec as u64, nsec)).ok_or_else(|| {
-        io::Error::other("time out of range")
-    })?;
+    let when = UNIX_EPOCH
+        .checked_add(Duration::new(sec as u64, nsec))
+        .ok_or_else(|| io::Error::other("time out of range"))?;
     let file = File::open(path)?;
     file.set_modified(when)
 }
@@ -2160,6 +2208,52 @@ fn side_mode(file: &FilePatch, which_new: bool) -> u32 {
         file.new_mode
     } else {
         file.old_mode
+    }
+}
+
+/// Permission bits to store, or `S_IFLNK` when the result must be a symlink.
+fn output_mode(file: &FilePatch, info: &InputInfo, applied: &Applied) -> Option<u32> {
+    let old_mode = side_mode(file, applied.reverse);
+    let new_mode = side_mode(file, !applied.reverse);
+    let new_type = new_mode & S_IFMT;
+    let old_type = old_mode & S_IFMT;
+    if new_type == S_IFLNK || (new_type == 0 && old_type == S_IFLNK) {
+        return Some(S_IFLNK);
+    }
+    let set_mode = new_mode != 0 && old_mode != new_mode;
+    if info.exists || set_mode {
+        Some(if set_mode {
+            new_mode & 0o7777
+        } else {
+            info.mode
+        })
+    } else {
+        None
+    }
+}
+
+/// The unified parser misses a `\ No newline` marker that follows the line
+/// which fills the hunk count. Symlink text is the link target, so that extra
+/// newline points the link at the wrong name. Drop one trailing newline from
+/// the last old line and the last new line. A marker that was already applied
+/// leaves no newline, and this is a no-op for that line.
+fn strip_symlink_hunk_newlines(hunk: &mut Hunk) {
+    let mut saw_eq = false;
+    let mut last_old = None;
+    let mut last_new = None;
+    for (index, line) in hunk.lines.iter().enumerate() {
+        match line.ch {
+            b'=' => saw_eq = true,
+            b'*' | b'^' => {}
+            _ if !saw_eq => last_old = Some(index),
+            _ => last_new = Some(index),
+        }
+    }
+    for index in [last_old, last_new].into_iter().flatten() {
+        let text = &mut hunk.lines[index].text;
+        if text.last() == Some(&b'\n') {
+            text.pop();
+        }
     }
 }
 
