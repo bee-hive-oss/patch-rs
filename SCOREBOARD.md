@@ -42,6 +42,7 @@ Coverage columns added 2026-11-26. New rows include C lines %, C branches %, Rus
 | 2026-11-28 15:03 | `91e6036` | 32 pass | clean | 47/49 | n/a | 47/49 | 76.4% | 65.3% | 80.9% | 68.1% | PR #53 merged Nov 28: Do not hang on huge null-range hunk offsets (CVE-2026-56289 / GNU patch 2.8) |
 | 2026-11-28 15:11 | `a7084cc` | 33 pass | clean | 47/49 | n/a | 47/49 | 76.4% | 65.3% | 81.0% | 68.4% | PR #54 merged Nov 28: Reject a normal-diff command followed by a lone dot without looping (GNU patch 2.8) |
 | 2026-11-28 15:31 | `3c4cbf8` | 33 pass | clean | 47/49 | n/a | 47/49 | 76.4% | 65.3% | 81.0% | 68.4% | PR #40 merged Nov 28: Starter cases for reverse patches: -R, -t and -N |
+| 2026-11-28 19:35 | `01a35d9` | 33 pass | clean | 47/49 | n/a | 47/49 | 76.4% | 65.3% | 81.0% | 68.4% | PR #55 merged Nov 28: Keep absolute in-tree symlink targets resolved from the working directory (Savannah #68311) (edits protected tests/) |
 
 ## Upstream C bugs fixed
 
