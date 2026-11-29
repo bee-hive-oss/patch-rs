@@ -1805,7 +1805,7 @@ impl Engine<'_> {
         })?;
         let script = File::open(&script_path).map_err(|_| "ed FAILED".to_string())?;
         let status = Command::new("ed")
-            .arg("-")
+            .arg("-s")
             .arg(&out_path)
             .stdin(script)
             .status();
@@ -2800,5 +2800,55 @@ No file to patch.  Skipping patch.
         let (status, output) = run(&[]);
         assert_eq!(status, 0, "{output}");
         assert_eq!(output, "patching file - (read from f)\none\ntwo\nthree\n");
+    }
+
+    #[test]
+    fn ed_is_invoked_with_posix_script_flag() {
+        let _lock = cwd_lock().lock().unwrap_or_else(|err| err.into_inner());
+        let root = std::env::temp_dir().join(format!("patch-rs-ed-s-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("bin")).unwrap();
+        let _tmp = TmpGuard(root.clone());
+        let original = std::env::current_dir().unwrap();
+        let _cwd = CwdGuard(original);
+        std::env::set_current_dir(&root).unwrap();
+
+        let record = root.join("argv.txt");
+        let stand_in = root.join("bin/ed");
+        fs::write(
+            &stand_in,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$1\" > '{}'\nexec /usr/bin/ed \"$@\"\n",
+                record.display()
+            ),
+        )
+        .unwrap();
+        set_mode(&stand_in, 0o755);
+
+        let saved = std::env::var("PATH").unwrap_or_default();
+        // SAFETY: this test holds `cwd_lock`, so no other patch-rs test is
+        // spawning `ed` while PATH points at the stand-in.
+        unsafe {
+            std::env::set_var("PATH", format!("{}:{}", root.join("bin").display(), saved));
+        }
+        struct PathGuard(String);
+        impl Drop for PathGuard {
+            fn drop(&mut self) {
+                // SAFETY: same exclusive section as the set above; restored
+                // before the test lock is released.
+                unsafe {
+                    std::env::set_var("PATH", &self.0);
+                }
+            }
+        }
+        let _path = PathGuard(saved);
+
+        fs::write(root.join("f"), "a\n").unwrap();
+        let patch = root.join("e.diff");
+        fs::write(&patch, "1c\nb\n.\n").unwrap();
+        let (status, output) = apply_in_dir(&patch, &["-e", "f"]);
+        assert_eq!(status, 0, "{output}");
+        assert_eq!(fs::read_to_string(&record).unwrap(), "-s\n");
+        assert_eq!(fs::read(root.join("f")).unwrap(), b"b\n");
     }
 }
