@@ -631,6 +631,11 @@ impl<'a> Engine<'a> {
     }
 
     fn read_only_blocked(&mut self, pick: &Pick, info: &InputInfo) -> bool {
+        // GNU patch 2.8.1 ignores read-only input when -o writes elsewhere,
+        // and when the file was already refused.
+        if self.opt.output.is_some() || pick.skip {
+            return false;
+        }
         if self.opt.read_only == ReadOnly::Ignore || !info.exists || info.kind == S_IFLNK {
             return false;
         }
@@ -2711,5 +2716,53 @@ No file to patch.  Skipping patch.
             "File '' is not a regular file -- refusing to patch\n1 out of 1 hunk ignored\n"
         );
         assert_eq!(status, 1);
+    }
+
+    fn set_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(path).unwrap().permissions();
+        perms.set_mode(mode);
+        fs::set_permissions(path, perms).unwrap();
+    }
+
+    #[test]
+    fn read_only_is_skipped_for_output_and_refused_files() {
+        let _lock = cwd_lock().lock().unwrap_or_else(|err| err.into_inner());
+        let root = std::env::temp_dir().join(format!("patch-rs-ro-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let _tmp = TmpGuard(root.clone());
+        let original = std::env::current_dir().unwrap();
+        let _cwd = CwdGuard(original);
+        std::env::set_current_dir(&root).unwrap();
+
+        let patch = root.join("p.diff");
+        fs::write(&patch, "--- f\n+++ f\n@@ -1 +1 @@\n-one\n+uno\n").unwrap();
+        fs::write(root.join("f"), "one\n").unwrap();
+        set_mode(&root.join("f"), 0o444);
+
+        let (status, output) = apply_in_dir(&patch, &["-o", "out"]);
+        assert_eq!(status, 0, "{output}");
+        assert_eq!(output, "patching file out (read from f)\n");
+        assert_eq!(fs::read(root.join("out")).unwrap(), b"uno\n");
+        assert_eq!(fs::read(root.join("f")).unwrap(), b"one\n");
+
+        let _ = fs::remove_file(root.join("out"));
+        let (status, output) = apply_in_dir(&patch, &["--read-only=fail", "-o", "out"]);
+        assert_eq!(status, 0, "{output}");
+        assert_eq!(output, "patching file out (read from f)\n");
+        assert!(!output.contains("read-only"));
+        assert_eq!(fs::read(root.join("out")).unwrap(), b"uno\n");
+
+        let _ = fs::remove_file(root.join("f"));
+        fs::create_dir(root.join("f")).unwrap();
+        set_mode(&root.join("f"), 0o555);
+        let (status, output) = apply_in_dir(&patch, &[]);
+        assert_eq!(status, 1, "{output}");
+        assert_eq!(
+            output,
+            "File f is not a regular file -- refusing to patch\n1 out of 1 hunk ignored -- saving rejects to file f.rej\n"
+        );
+        assert!(!output.contains("read-only"));
     }
 }
