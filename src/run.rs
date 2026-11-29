@@ -216,22 +216,20 @@ impl<'a> Engine<'a> {
             if let Some(from) = &self.opt.original
                 && let Some(to) = &self.opt.output
             {
-                if to != "-" && !self.opt.dry_run {
-                    if self.opt.verbosity != Verbosity::Silent {
-                        self.say(&format!(
-                            "patching file {} (read from {})\n",
-                            self.opt.quote(to),
-                            self.opt.quote(from)
-                        ));
-                    }
-                    let data = fs::read(from).unwrap_or_default();
-                    self.write_output_bytes(Path::new(to), &data, None)?;
-                } else if self.opt.verbosity != Verbosity::Silent {
+                if self.opt.verbosity != Verbosity::Silent {
                     self.say(&format!(
                         "patching file {} (read from {})\n",
                         self.opt.quote(to),
                         self.opt.quote(from)
                     ));
+                }
+                if !self.opt.dry_run {
+                    let data = fs::read(from).unwrap_or_default();
+                    if to == "-" {
+                        self.write_stdout(&data);
+                    } else {
+                        self.write_output_bytes(Path::new(to), &data, None)?;
+                    }
                 }
             }
             return Ok(0);
@@ -2764,5 +2762,43 @@ No file to patch.  Skipping patch.
             "File f is not a regular file -- refusing to patch\n1 out of 1 hunk ignored -- saving rejects to file f.rej\n"
         );
         assert!(!output.contains("read-only"));
+    }
+
+    #[test]
+    fn empty_patch_copies_input_to_stdout() {
+        let _lock = cwd_lock().lock().unwrap_or_else(|err| err.into_inner());
+        let root = std::env::temp_dir().join(format!("patch-rs-dash-o-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let _tmp = TmpGuard(root.clone());
+        let original = std::env::current_dir().unwrap();
+        let _cwd = CwdGuard(original);
+        std::env::set_current_dir(&root).unwrap();
+        fs::write(root.join("f"), "one\ntwo\nthree\n").unwrap();
+
+        let run = |extra: &[&str]| {
+            let mut argv = vec!["patch".to_string()];
+            argv.extend(extra.iter().copied().map(str::to_string));
+            argv.extend([
+                "-o".to_string(),
+                "-".to_string(),
+                "f".to_string(),
+                "/dev/null".to_string(),
+            ]);
+            let opt = cli::parse_with(&argv, &clean_env()).unwrap();
+            run_captured(&opt)
+        };
+        let (status, output) = run(&[]);
+        assert_eq!(status, 0, "{output}");
+        assert_eq!(output, "patching file - (read from f)\none\ntwo\nthree\n");
+
+        let (status, output) = run(&["--dry-run"]);
+        assert_eq!(status, 0, "{output}");
+        assert_eq!(output, "patching file - (read from f)\n");
+
+        set_mode(&root.join("f"), 0o444);
+        let (status, output) = run(&[]);
+        assert_eq!(status, 0, "{output}");
+        assert_eq!(output, "patching file - (read from f)\none\ntwo\nthree\n");
     }
 }
