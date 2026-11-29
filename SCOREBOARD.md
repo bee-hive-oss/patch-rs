@@ -46,6 +46,7 @@ Coverage columns added 2026-11-26. New rows include C lines %, C branches %, Rus
 | 2026-11-28 19:39 | `1b950f1` | 34 pass | clean | 47/49 | n/a | 47/49 | 76.4% | 65.3% | 80.8% | 68.3% | PR #56 merged Nov 28: Refuse to patch an empty file name like GNU patch 2.8.1 |
 | 2026-11-28 19:44 | `b7c3311` | 35 pass | clean | 47/49 | n/a | 47/49 | 76.4% | 65.3% | 80.8% | 68.4% | PR #57 merged Nov 28: Skip the read-only check when -o is given or the file is already skipped (GNU patch 2.8.1) |
 | 2026-11-28 19:49 | `2a10f78` | 36 pass | clean | 47/49 | n/a | 47/49 | 76.4% | 65.3% | 80.9% | 68.4% | PR #58 merged Nov 28: Copy the input to standard output for -o - with an empty patch |
+| 2026-11-28 19:55 | `d5318b8` | 37 pass | clean | 47/49 | n/a | 47/49 | 76.4% | 65.3% | 80.9% | 68.4% | PR #59 merged Nov 28: Run ed with -s instead of - for ed-style patches (GNU patch 2.8.1) |
 
 ## Upstream C bugs fixed
 
