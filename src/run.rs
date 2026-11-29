@@ -532,6 +532,28 @@ impl<'a> Engine<'a> {
     }
 
     fn load_input(&mut self, name: &str, patch_type: u32) -> Result<InputInfo, String> {
+        // GNU patch 2.8.1 safe_stat rejects an empty path with EINVAL before
+        // any write, so the hunk is ignored instead of a rename error.
+        if name.is_empty() {
+            let what = if patch_type == S_IFLNK {
+                "symbolic link"
+            } else {
+                "regular file"
+            };
+            self.say(&format!(
+                "File {} is not a {what} -- refusing to patch\n",
+                self.opt.quote(name)
+            ));
+            return Ok(InputInfo {
+                data: Vec::new(),
+                exists: false,
+                len: 0,
+                mode: 0o666,
+                kind: S_IFREG,
+                refused: true,
+                mtime: None,
+            });
+        }
         let path = Path::new(name);
         let meta = if self.opt.follow_symlinks {
             fs::metadata(path)
@@ -2577,10 +2599,14 @@ mod tests {
         }
     }
 
+    fn cwd_lock() -> &'static Mutex<()> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        &LOCK
+    }
+
     #[test]
     fn reverse_delete_rejects_out_of_tree_names() {
-        static LOCK: Mutex<()> = Mutex::new(());
-        let _lock = LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let _lock = cwd_lock().lock().unwrap_or_else(|err| err.into_inner());
 
         let root = std::env::temp_dir().join(format!("patch-rs-cve-115207-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
@@ -2656,5 +2682,34 @@ No file to patch.  Skipping patch.
         assert_eq!(output, "checking file f\n");
         assert_eq!(fs::read(work.join("f")).unwrap(), b"1\n");
         assert!(!root.join("g").exists());
+    }
+
+    #[test]
+    fn empty_file_name_is_refused() {
+        let _lock = cwd_lock().lock().unwrap_or_else(|err| err.into_inner());
+        let root = std::env::temp_dir().join(format!("patch-rs-empty-name-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let _tmp = TmpGuard(root.clone());
+        let original = std::env::current_dir().unwrap();
+        let _cwd = CwdGuard(original);
+        std::env::set_current_dir(&root).unwrap();
+
+        let patch = root.join("p.diff");
+        fs::write(&patch, "--- /dev/null\n+++ f\n@@ -0,0 +1 @@\n+x\n").unwrap();
+        let argv = vec![
+            "patch".to_string(),
+            "-r-".to_string(),
+            String::new(),
+            "-i".to_string(),
+            patch.display().to_string(),
+        ];
+        let opt = cli::parse_with(&argv, &clean_env()).unwrap();
+        let (status, output) = run_captured(&opt);
+        assert_eq!(
+            output,
+            "File '' is not a regular file -- refusing to patch\n1 out of 1 hunk ignored\n"
+        );
+        assert_eq!(status, 1);
     }
 }
