@@ -840,13 +840,17 @@ fn parse_unified_hunk(lines: &[SrcLine], start: usize) -> Result<(Hunk, usize), 
         let nl = lines[index].nl;
         index += 1;
         if raw.first() == Some(&b'\\') {
-            // "\ No newline..." applies to the previous body line.
-            if let Some(last) = body.last_mut()
-                && last.1.last() == Some(&b'\n')
-            {
-                last.1.pop();
+            // GNU 2.8.1 treats "\ No newline" as a marker only when the
+            // previous body line has text besides its newline (1 < chars_read).
+            // An empty line leaves the marker for the normal malformed check.
+            let has_text = body
+                .last()
+                .is_some_and(|last| last.1.last() == Some(&b'\n') && last.1.len() > 1);
+            if has_text {
+                body.last_mut().unwrap().1.pop();
+                continue;
             }
-            continue;
+            return Err(malformed(lines, index - 1));
         }
         let (ch, text) = if raw.is_empty() || raw[0] == b'\t' {
             (b' ', with_nl(raw, nl))
@@ -1144,7 +1148,9 @@ fn drop_incomplete(text: &mut Vec<u8>, lines: &[SrcLine], index: usize) {
     let Some(next) = lines.get(index + 1) else {
         return;
     };
-    if next.raw.first() == Some(&b'\\') && text.last() == Some(&b'\n') {
+    // GNU 2.8.1 uses 3 < chars_read: the two-character prefix plus text
+    // besides the newline. An empty "< " / "> " line keeps its newline.
+    if next.raw.first() == Some(&b'\\') && text.last() == Some(&b'\n') && text.len() > 1 {
         text.pop();
     }
 }
@@ -2113,6 +2119,42 @@ mod tests {
         let parsed = parse_patch(b"").unwrap();
         assert!(parsed.files.is_empty());
         assert!(!parsed.only_garbage);
+    }
+
+    #[test]
+    fn empty_line_before_no_newline_marker() {
+        let unified =
+            parse_patch(b"--- f\n+++ f\n@@ -1 +1 @@\n-\n\\ No newline at end of file\n+b\n")
+                .unwrap();
+        let err = unified.files[0].parse_error.as_deref().unwrap();
+        assert!(
+            err.contains("malformed patch at line 5: \\ No newline at end of file"),
+            "{err}"
+        );
+
+        let normal = parse_patch(b"1c1\n< x\n---\n> \n\\ No newline at end of file\n").unwrap();
+        let added = normal.files[0].hunks[0]
+            .lines
+            .iter()
+            .find(|line| line.ch == b'+')
+            .unwrap();
+        assert_eq!(added.text, b"\n");
+
+        let empty_add =
+            parse_patch(b"--- f\n+++ f\n@@ -1 +1 @@\n-x\n+\n\\ No newline at end of file\n")
+                .unwrap();
+        assert!(empty_add.files[0].parse_error.is_none());
+        let plus = empty_add.files[0].hunks[0]
+            .lines
+            .iter()
+            .find(|line| line.ch == b'+')
+            .unwrap();
+        assert_eq!(plus.text, b"\n");
+
+        let empty_remove =
+            parse_patch(b"1c1\n< \n\\ No newline at end of file\n---\n> y\n").unwrap();
+        let err = empty_remove.files[0].parse_error.as_deref().unwrap();
+        assert!(err.contains("'---' expected at line 3"), "{err}");
     }
 
     #[test]
