@@ -49,6 +49,7 @@ Coverage columns added 2026-11-26. New rows include C lines %, C branches %, Rus
 | 2026-11-28 19:55 | `d5318b8` | 37 pass | clean | 47/49 | n/a | 47/49 | 76.4% | 65.3% | 80.9% | 68.4% | PR #59 merged Nov 28: Run ed with -s instead of - for ed-style patches (GNU patch 2.8.1) |
 | 2026-11-28 20:00 | `1ba1b33` | 38 pass | clean | 47/49 | n/a | 47/49 | 76.4% | 65.3% | 80.8% | 68.4% | PR #60 merged Nov 28: Quote the file name in the Cannot stat file backup warning (GNU patch 2.8.1) |
 | 2026-11-28 20:05 | `57c00a0` | 39 pass | clean | 47/49 | n/a | 47/49 | 76.4% | 65.3% | 80.8% | 68.4% | PR #61 merged Nov 28: Keep an empty last hunk line when No newline follows it (GNU patch 2.8.1 malformed-hunk guard) |
+| 2026-11-28 20:10 | `4ebdfb9` | 39 pass | clean | 47/49 | n/a | 47/49 | 76.4% | 65.3% | 80.8% | 68.4% | PR #62 merged Nov 28: Report GNU patch 2.8.1 in --version and the project description |
 
 ## Upstream C bugs fixed
 
