@@ -1,0 +1,13 @@
+{
+  "args": [
+    "-p0",
+    "-f"
+  ],
+  "files": {
+    "sub/target": "old\n"
+  },
+  "symlinks": {
+    "d1/link": "{work}/sub"
+  },
+  "stdin": "--- d1/link/target\n+++ d1/link/target\n@@ -1 +1 @@\n-old\n+new\n"
+}
