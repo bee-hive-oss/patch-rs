@@ -1,6 +1,6 @@
 //! Apply parsed diffs, write reject files, and back up originals.
 //!
-//! Messages, exit codes, and the files left behind follow GNU patch 2.8.
+//! Messages, exit codes, and the files left behind follow GNU patch 2.8.1.
 //! A backup is made for `-b`, or by default when a hunk mismatches or fails.
 //! The same inode is backed up only before this run replaces it. Deletes wait
 //! until every file has been applied, so a later create still sees the

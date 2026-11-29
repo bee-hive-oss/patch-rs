@@ -1,6 +1,6 @@
 # patch-rs
 
-A faithful Rust port of [GNU patch](https://www.gnu.org/software/patch/) 2.8.
+A faithful Rust port of [GNU patch](https://www.gnu.org/software/patch/) 2.8.1.
 The program is meant to match GNU patch: the same messages, exit codes, and
 files written. It does not add features beyond that port.
 
@@ -11,7 +11,7 @@ cargo build
 ./target/debug/patch --help
 ```
 
-The GNU patch 2.8 test scripts live in `tests/gnu_patch_testsuite/` (see
+The GNU patch 2.8.1 test scripts live in `tests/gnu_patch_testsuite/` (see
 `ORIGIN.md`). Score this binary with:
 
 ```sh

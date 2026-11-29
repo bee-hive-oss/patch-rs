@@ -1,4 +1,4 @@
-//! Faithful Rust port of GNU patch 2.8.
+//! Faithful Rust port of GNU patch 2.8.1.
 
 pub mod apply;
 pub mod cli;

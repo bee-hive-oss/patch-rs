@@ -1,4 +1,4 @@
-//! Command-line parsing for GNU patch 2.8.
+//! Command-line parsing for GNU patch 2.8.1.
 //!
 //! Long and short options follow GNU `getopt_long`: options may follow
 //! operands unless `POSIXLY_CORRECT` is set, `--` ends options, and long
@@ -469,8 +469,8 @@ Report bugs to <bug-patch@gnu.org>.
 
 pub fn version_text() -> &'static str {
     "\
-GNU patch 2.8
-Copyright 1989-2025 Free Software Foundation, Inc.
+GNU patch 2.8.1
+Copyright 1989-2026 Free Software Foundation, Inc.
 Copyright 1984-1988 Larry Wall
 
 License GPLv3+: GNU GPL version 3 or later <http://gnu.org/licenses/gpl.html>.
@@ -1339,7 +1339,8 @@ Valid arguments are:
 
     #[test]
     fn version_and_help_text() {
-        assert!(version_text().starts_with("GNU patch 2.8\n"));
+        assert!(version_text().starts_with("GNU patch 2.8.1\n"));
+        assert!(version_text().contains("Copyright 1989-2026 Free Software Foundation, Inc.\n"));
         assert!(version_text().contains("Written by Larry Wall and Paul Eggert\n"));
         let help = help_text("patch");
         assert!(help.starts_with("Usage: patch [OPTION]... [ORIGFILE [PATCHFILE]]\n"));
