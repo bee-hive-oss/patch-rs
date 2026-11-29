@@ -1454,7 +1454,10 @@ impl Engine<'_> {
     /// Copy a backup and leave the original inode alone. Used when no hunk applied.
     fn backup_unmodified(&mut self, path: &str) -> Result<(), String> {
         if file_ids(path, self.opt.follow_symlinks).is_none() {
-            self.say(&format!("Cannot stat file {path}, skipping backup\n"));
+            self.say(&format!(
+                "Cannot stat file {}, skipping backup\n",
+                self.opt.quote(path)
+            ));
             return Ok(());
         }
         self.create_backup(path, true, true)
@@ -1470,7 +1473,10 @@ impl Engine<'_> {
             let meta = match metadata_of(path, self.opt.follow_symlinks) {
                 Ok(meta) => meta,
                 Err(_) => {
-                    self.say(&format!("Cannot stat file {path}, skipping backup\n"));
+                    self.say(&format!(
+                        "Cannot stat file {}, skipping backup\n",
+                        self.opt.quote(path)
+                    ));
                     return Ok(());
                 }
             };
@@ -2850,5 +2856,31 @@ No file to patch.  Skipping patch.
         assert_eq!(status, 0, "{output}");
         assert_eq!(fs::read_to_string(&record).unwrap(), "-s\n");
         assert_eq!(fs::read(root.join("f")).unwrap(), b"b\n");
+    }
+
+    #[test]
+    fn missing_backup_quotes_spaced_name() {
+        let _lock = cwd_lock().lock().unwrap_or_else(|err| err.into_inner());
+        let root = std::env::temp_dir().join(format!("patch-rs-stat-quote-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let _tmp = TmpGuard(root.clone());
+        let original = std::env::current_dir().unwrap();
+        let _cwd = CwdGuard(original);
+        std::env::set_current_dir(&root).unwrap();
+
+        let patch = root.join("p.diff");
+        fs::write(&patch, "--- a b\n+++ a b\n@@ -1 +1 @@\n-old\n+new\n").unwrap();
+        let (status, output) = apply_in_dir(&patch, &["-f", "a b"]);
+        assert_eq!(status, 1, "{output}");
+        assert_eq!(
+            output,
+            "\
+patching file 'a b'
+Hunk #1 FAILED at 1.
+Cannot stat file 'a b', skipping backup
+1 out of 1 hunk FAILED -- saving rejects to file 'a b.rej'
+"
+        );
     }
 }
