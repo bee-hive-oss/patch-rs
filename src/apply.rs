@@ -293,14 +293,70 @@ fn write_hunk_line(out: &mut OutState, text: &[u8]) {
     }
 }
 
+/// `#ifdef` / `#ifndef` / `#else` / `#endif` placement, matching `apply_hunk`
+/// in GNU patch when `-D NAME` is set.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DefState {
+    Outside,
+    InIfndef,
+    InIfdef,
+    InElse,
+}
+
+fn put_named(out: &mut OutState, keyword: &str, name: &str) {
+    if !out.after_newline {
+        out.buf.push(b'\n');
+    }
+    out.buf.extend_from_slice(keyword.as_bytes());
+    out.buf.extend_from_slice(name.as_bytes());
+    out.buf.push(b'\n');
+    out.after_newline = true;
+}
+
+fn put_plain(out: &mut OutState, text: &str) {
+    if !out.after_newline {
+        out.buf.push(b'\n');
+    }
+    out.buf.extend_from_slice(text.as_bytes());
+    out.after_newline = true;
+}
+
+fn open_define(out: &mut OutState, state: &mut DefState, name: &str, added: bool) {
+    match (*state, added) {
+        (DefState::Outside, false) => {
+            put_named(out, "#ifndef ", name);
+            *state = DefState::InIfndef;
+        }
+        (DefState::InIfdef, false) | (DefState::InIfndef, true) => {
+            put_plain(out, "#else\n");
+            *state = DefState::InElse;
+        }
+        (DefState::Outside, true) => {
+            put_named(out, "#ifdef ", name);
+            *state = DefState::InIfdef;
+        }
+        _ => {}
+    }
+}
+
+fn close_define(out: &mut OutState, state: &mut DefState) {
+    if *state != DefState::Outside {
+        put_plain(out, "#endif\n");
+        *state = DefState::Outside;
+    }
+}
+
 /// Apply `hunk` at 1-based `where`, appending to `output` which already holds
 /// the lines copied before this hunk. `frozen` is the last input line copied.
+///
+/// `ifdef` is the `-D NAME` symbol. `None` writes the patched file unchanged.
 pub fn apply_hunk(
     hunk: &Hunk,
     lines: &[Vec<u8>],
     where_line: i64,
     output: &mut Vec<u8>,
     frozen: &mut i64,
+    ifdef: Option<&str>,
 ) -> Result<(), ApplyError> {
     let mut out = OutState {
         buf: std::mem::take(output),
@@ -315,6 +371,7 @@ pub fn apply_hunk(
     let mut new = lastline + 1;
     let pat_end = hunk.end();
     let mut where_line = where_line;
+    let mut def_state = DefState::Outside;
     where_line -= 1;
     while hunk.ch(new) == b'=' || hunk.ch(new) == b'\n' {
         new += 1;
@@ -326,6 +383,10 @@ pub fn apply_hunk(
                 *frozen = out.frozen;
                 return Err(ApplyError::Misordered);
             }
+            if let Some(name) = ifdef {
+                open_define(&mut out, &mut def_state, name, false);
+                write_hunk_line(&mut out, hunk.text(old));
+            }
             out.frozen += 1;
             old += 1;
         } else if new > pat_end {
@@ -335,6 +396,9 @@ pub fn apply_hunk(
                 *output = out.buf;
                 *frozen = out.frozen;
                 return Err(ApplyError::Misordered);
+            }
+            if let Some(name) = ifdef {
+                open_define(&mut out, &mut def_state, name, true);
             }
             write_hunk_line(&mut out, hunk.text(new));
             new += 1;
@@ -348,9 +412,22 @@ pub fn apply_hunk(
                 *frozen = out.frozen;
                 return Err(ApplyError::Misordered);
             }
+            if let Some(name) = ifdef {
+                // GNU asserts `after_newline` here and always skips the
+                // leading newline of the `#ifndef` string.
+                put_named(&mut out, "#ifndef ", name);
+                def_state = DefState::InIfndef;
+            }
             while hunk.ch(old) == b'!' {
+                if ifdef.is_some() {
+                    write_hunk_line(&mut out, hunk.text(old));
+                }
                 out.frozen += 1;
                 old += 1;
+            }
+            if ifdef.is_some() {
+                put_plain(&mut out, "#else\n");
+                def_state = DefState::InElse;
             }
             while hunk.ch(new) == b'!' {
                 write_hunk_line(&mut out, hunk.text(new));
@@ -359,6 +436,9 @@ pub fn apply_hunk(
         } else {
             old += 1;
             new += 1;
+            if ifdef.is_some() {
+                close_define(&mut out, &mut def_state);
+            }
         }
     }
     if new <= pat_end && hunk.ch(new) == b'+' {
@@ -367,10 +447,16 @@ pub fn apply_hunk(
             *frozen = out.frozen;
             return Err(ApplyError::Misordered);
         }
+        if let Some(name) = ifdef {
+            open_define(&mut out, &mut def_state, name, true);
+        }
         while new <= pat_end && hunk.ch(new) == b'+' {
             write_hunk_line(&mut out, hunk.text(new));
             new += 1;
         }
+    }
+    if ifdef.is_some() {
+        close_define(&mut out, &mut def_state);
     }
     *output = out.buf;
     *frozen = out.frozen;
@@ -712,7 +798,7 @@ mod tests {
         assert_eq!(offset, 0);
         let mut output = Vec::new();
         let mut frozen = 0i64;
-        assert!(apply_hunk(hunk, &lines, 1, &mut output, &mut frozen).is_ok());
+        assert!(apply_hunk(hunk, &lines, 1, &mut output, &mut frozen, None).is_ok());
         spew_rest(&lines, &mut output, &mut frozen);
         assert_eq!(output, b"new\n");
     }
@@ -740,5 +826,73 @@ mod tests {
         let found = locate_hunk(hunk, &lines, 0, &mut offset, 0, false);
         assert_eq!(found, Some(3));
         assert_eq!(offset, -999999999997);
+    }
+
+    fn applied(patch: &[u8], input: &[u8], ifdef: Option<&str>) -> Vec<u8> {
+        let parsed = parse_patch(patch).unwrap();
+        let hunk = &parsed.files[0].hunks[0];
+        let lines = split_file(input);
+        let mut offset = 0i64;
+        let found = locate_hunk(hunk, &lines, 0, &mut offset, 0, false).unwrap();
+        let mut output = Vec::new();
+        let mut frozen = 0i64;
+        apply_hunk(hunk, &lines, found, &mut output, &mut frozen, ifdef).unwrap();
+        assert!(spew_rest(&lines, &mut output, &mut frozen));
+        output
+    }
+
+    #[test]
+    fn ifdef_change_add_and_delete_match_gnu() {
+        let input = b"1\n2\n3\n4\n5\n";
+        let change = b"--- f\n+++ f\n@@ -2,3 +2,3 @@\n 2\n-3\n+X\n 4\n";
+        let add = b"--- f\n+++ f\n@@ -2,2 +2,3 @@\n 2\n+N\n 3\n";
+        let delete = b"--- f\n+++ f\n@@ -2,3 +2,2 @@\n 2\n-3\n 4\n";
+        assert_eq!(
+            applied(change, input, Some("FOO")),
+            b"1\n2\n#ifndef FOO\n3\n#else\nX\n#endif\n4\n5\n"
+        );
+        assert_eq!(
+            applied(add, input, Some("FOO")),
+            b"1\n2\n#ifdef FOO\nN\n#endif\n3\n4\n5\n"
+        );
+        assert_eq!(
+            applied(delete, input, Some("FOO")),
+            b"1\n2\n#ifndef FOO\n3\n#endif\n4\n5\n"
+        );
+        assert_eq!(applied(change, input, None), b"1\n2\nX\n4\n5\n");
+        assert_eq!(applied(add, input, None), b"1\n2\nN\n3\n4\n5\n");
+        assert_eq!(applied(delete, input, None), b"1\n2\n4\n5\n");
+    }
+
+    #[test]
+    fn ifdef_context_and_normal_change_match_unified() {
+        let input = b"1\n2\n3\n4\n5\n";
+        let want = b"1\n2\n#ifndef FOO\n3\n#else\nX\n#endif\n4\n5\n";
+        let context = b"\
+*** f
+--- f
+***************
+*** 1,5 ****
+  1
+  2
+! 3
+  4
+  5
+--- 1,5 ----
+  1
+  2
+! X
+  4
+  5
+";
+        let normal = b"\
+Index: f
+3c3
+< 3
+---
+> X
+";
+        assert_eq!(applied(context, input, Some("FOO")), want);
+        assert_eq!(applied(normal, input, Some("FOO")), want);
     }
 }

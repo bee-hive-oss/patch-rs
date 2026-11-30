@@ -1120,7 +1120,14 @@ impl Engine<'_> {
                 }
             } else if !hunk_failed {
                 let at = where_line.unwrap_or(1);
-                match apply::apply_hunk(hunk, &lines, at, &mut output, &mut frozen) {
+                match apply::apply_hunk(
+                    hunk,
+                    &lines,
+                    at,
+                    &mut output,
+                    &mut frozen,
+                    self.opt.ifdef.as_deref(),
+                ) {
                     Ok(()) => out_offset += hunk.repl_lines - hunk.ptrn_lines,
                     Err(ApplyError::Misordered) => hunk_failed = true,
                     Err(ApplyError::Mangled { old, new }) => {
