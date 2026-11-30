@@ -2729,6 +2729,27 @@ No file to patch.  Skipping patch.
         fs::set_permissions(path, perms).unwrap();
     }
 
+    /// First executable named `ed` in `path_var`, as an absolute path.
+    fn ed_on_path(path_var: &str) -> Option<PathBuf> {
+        use std::os::unix::fs::PermissionsExt;
+        for dir in std::env::split_paths(path_var) {
+            let dir = if dir.as_os_str().is_empty() {
+                PathBuf::from(".")
+            } else {
+                dir
+            };
+            let candidate = dir.join("ed");
+            let Ok(meta) = fs::metadata(&candidate) else {
+                continue;
+            };
+            if !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
+                continue;
+            }
+            return Some(fs::canonicalize(&candidate).unwrap_or(candidate));
+        }
+        None
+    }
+
     #[test]
     fn read_only_is_skipped_for_output_and_refused_files() {
         let _lock = cwd_lock().lock().unwrap_or_else(|err| err.into_inner());
@@ -2819,19 +2840,23 @@ No file to patch.  Skipping patch.
         let _cwd = CwdGuard(original);
         std::env::set_current_dir(&root).unwrap();
 
+        let saved = std::env::var("PATH").unwrap_or_default();
+        let real_ed = ed_on_path(&saved).unwrap_or_else(|| {
+            panic!("ed is not on PATH ({saved})");
+        });
         let record = root.join("argv.txt");
         let stand_in = root.join("bin/ed");
         fs::write(
             &stand_in,
             format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$1\" > '{}'\nexec /usr/bin/ed \"$@\"\n",
-                record.display()
+                "#!/bin/sh\nprintf '%s\\n' \"$1\" > '{}'\nexec '{}' \"$@\"\n",
+                record.display(),
+                real_ed.display()
             ),
         )
         .unwrap();
         set_mode(&stand_in, 0o755);
 
-        let saved = std::env::var("PATH").unwrap_or_default();
         // SAFETY: this test holds `cwd_lock`, so no other patch-rs test is
         // spawning `ed` while PATH points at the stand-in.
         unsafe {
