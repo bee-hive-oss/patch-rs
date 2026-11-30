@@ -2841,6 +2841,43 @@ No file to patch.  Skipping patch.
     }
 
     #[test]
+    fn ifdef_create_and_whole_file_delete_match_gnu() {
+        let _lock = cwd_lock().lock().unwrap_or_else(|err| err.into_inner());
+        let root = std::env::temp_dir().join(format!("patch-rs-ifdef-file-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let _tmp = TmpGuard(root.clone());
+        let original = std::env::current_dir().unwrap();
+        let _cwd = CwdGuard(original);
+        std::env::set_current_dir(&root).unwrap();
+
+        let create = root.join("c.diff");
+        fs::write(&create, "--- /dev/null\n+++ g\n@@ -0,0 +1 @@\n+new\n").unwrap();
+        let (status, output) = apply_in_dir(&create, &["-D", "FOO"]);
+        assert_eq!(status, 0, "{output}");
+        assert_eq!(output, "patching file g\n");
+        assert_eq!(fs::read(root.join("g")).unwrap(), b"#ifdef FOO\nnew\n#endif\n");
+
+        fs::write(root.join("f"), "1\n2\n3\n4\n5\n").unwrap();
+        let delete = root.join("d.diff");
+        fs::write(
+            &delete,
+            "--- f\n+++ /dev/null\n@@ -1,5 +0,0 @@\n-1\n-2\n-3\n-4\n-5\n",
+        )
+        .unwrap();
+        let (status, output) = apply_in_dir(&delete, &["-D", "FOO"]);
+        assert_eq!(status, 1, "{output}");
+        assert_eq!(
+            output,
+            "patching file f\nNot deleting file f as content differs from patch\n"
+        );
+        assert_eq!(
+            fs::read(root.join("f")).unwrap(),
+            b"#ifndef FOO\n1\n2\n3\n4\n5\n#endif\n"
+        );
+    }
+
+    #[test]
     fn new_output_file_is_mode_0600() {
         let _lock = cwd_lock().lock().unwrap_or_else(|err| err.into_inner());
         let root = std::env::temp_dir().join(format!("patch-rs-o-mode-{}", std::process::id()));
