@@ -22,6 +22,16 @@ tests/run_gnu_testsuite.sh
 The script prints `passed/total`. A test that fails to start counts as a
 failure in that total.
 
+## Starter cases
+
+The starter-case harness runs GNU patch and patch-rs on the same files, then compares the exit code, stdout, stderr, and every file byte for byte. Cases live in `tests/cases/` and the runner is `tests/diff_harness.py`.
+
+```sh
+python3 tests/diff_harness.py --ref /usr/local/bin/patch --cand "$PWD/target/release/patch"
+```
+
+It prints `SCOREBOARD: passed / total`.
+
 ## License
 
 GNU General Public License, version 3 or later. See `LICENSE`.
