@@ -56,6 +56,7 @@ Coverage columns added 2026-11-26. New rows include C lines %, C branches %, Rus
 | 2026-11-30 16:29 | `8864967` | 40 pass | clean | 47/49 | n/a | 47/49 | 76.4% | 65.3% | 80.8% | 68.3% | PR #79 merged Nov 30: Create a new -o output file with mode 0600 like GNU patch |
 | 2026-11-30 16:35 | `a0fca38` | 42 pass | clean | 47/49 | n/a | 47/49 | 76.4% | 65.3% | 80.3% | 68.1% | PR #80 merged Nov 30: Write #ifdef output for -D NAME on change, add, and delete hunks |
 | 2026-11-30 16:40 | `cd6c050` | 43 pass | clean | 47/49 | n/a | 47/49 | 76.4% | 65.3% | 80.3% | 68.1% | PR #81 merged Nov 30: Match GNU patch for -D NAME on file creates and whole-file deletes |
+| 2026-11-30 16:45 | `cc2af4c` | 44 pass | clean | 47/49 | n/a | 47/49 | 76.4% | 65.3% | 80.4% | 68.1% | PR #82 merged Nov 30: Let --dry-run apply several patches to one file in order (upstream GNU patch bug, intentional divergence) |
 
 ## Upstream C bugs fixed
 
