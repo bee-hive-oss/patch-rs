@@ -13,6 +13,7 @@ use crate::cli::{
 };
 use crate::diff::{self, DiffKind, FilePatch, Hunk, strip_name};
 use crate::merge;
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, IsTerminal, Read, Write};
 use std::os::unix::ffi::OsStrExt;
@@ -46,6 +47,9 @@ struct Engine<'a> {
     /// Unit tests set this so `say` does not write the process stdout.
     /// Cargo's harness prints on that fd while other tests finish.
     capture: Option<Vec<u8>>,
+    /// Bytes a dry run would have left, keyed by output name. A later patch
+    /// in the same run reads these instead of the file still on disk.
+    dry_inputs: HashMap<String, InputInfo>,
 }
 
 struct Names {
@@ -61,6 +65,7 @@ struct Pick {
     skip: bool,
 }
 
+#[derive(Clone)]
 struct InputInfo {
     data: Vec<u8>,
     exists: bool,
@@ -166,6 +171,7 @@ impl<'a> Engine<'a> {
             queued_inodes: Vec::new(),
             was_git: false,
             capture: None,
+            dry_inputs: HashMap::new(),
         }
     }
 
@@ -551,6 +557,11 @@ impl<'a> Engine<'a> {
                 refused: true,
                 mtime: None,
             });
+        }
+        if self.opt.dry_run
+            && let Some(cached) = self.dry_inputs.get(name)
+        {
+            return Ok(cached.clone());
         }
         let path = Path::new(name);
         let meta = if self.opt.follow_symlinks {
@@ -1315,7 +1326,9 @@ impl Engine<'_> {
                 || info.kind == S_IFLNK);
         let backup = self.wants_backup(applied);
         if delete {
-            if !self.opt.dry_run && info.exists {
+            if self.opt.dry_run {
+                self.dry_inputs.insert(out.to_string(), InputInfo::missing());
+            } else if info.exists {
                 self.queue_delete(out, backup)?;
             }
             return Ok(());
@@ -1338,6 +1351,20 @@ impl Engine<'_> {
         let set_mode = new_mode != 0 && old_mode != new_mode;
         let replace = applied.failed < applied.hunk_count || set_mode || file.copy || file.rename;
         if self.opt.dry_run {
+            if replace {
+                self.dry_inputs.insert(
+                    out.to_string(),
+                    InputInfo {
+                        data: applied.output.clone(),
+                        exists: true,
+                        len: applied.output.len() as u64,
+                        mode: info.mode,
+                        kind: info.kind,
+                        refused: false,
+                        mtime: info.mtime,
+                    },
+                );
+            }
             return Ok(());
         }
         if !replace {
@@ -2838,6 +2865,37 @@ No file to patch.  Skipping patch.
         let (status, output) = run(&[]);
         assert_eq!(status, 0, "{output}");
         assert_eq!(output, "patching file - (read from f)\none\ntwo\nthree\n");
+    }
+
+    #[test]
+    fn dry_run_applies_later_patches_to_the_same_file() {
+        let _lock = cwd_lock().lock().unwrap_or_else(|err| err.into_inner());
+        let root = std::env::temp_dir().join(format!("patch-rs-dry-seq-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let _tmp = TmpGuard(root.clone());
+        let original = std::env::current_dir().unwrap();
+        let _cwd = CwdGuard(original);
+        std::env::set_current_dir(&root).unwrap();
+
+        fs::write(root.join("f"), "1\n").unwrap();
+        let patch = root.join("d.diff");
+        fs::write(
+            &patch,
+            "--- f\n+++ f\n@@ -1 +1 @@\n-1\n+2\n--- f\n+++ f\n@@ -1 +1 @@\n-2\n+3\n",
+        )
+        .unwrap();
+
+        let (status, output) = apply_in_dir(&patch, &["--dry-run"]);
+        assert_eq!(status, 0, "{output}");
+        assert_eq!(output, "checking file f\nchecking file f\n");
+        assert!(!output.contains("FAILED"), "{output}");
+        assert_eq!(fs::read(root.join("f")).unwrap(), b"1\n");
+
+        let (status, output) = apply_in_dir(&patch, &[]);
+        assert_eq!(status, 0, "{output}");
+        assert_eq!(output, "patching file f\npatching file f\n");
+        assert_eq!(fs::read(root.join("f")).unwrap(), b"3\n");
     }
 
     #[test]
