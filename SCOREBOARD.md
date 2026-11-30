@@ -53,6 +53,7 @@ Coverage columns added 2026-11-26. New rows include C lines %, C branches %, Rus
 | 2026-11-28 20:17 | `8a3fb31` | 39 pass | clean | 47/49 | n/a | 47/49 | 76.4% | 65.3% | 80.8% | 68.4% | PR #63 merged Nov 28: Replace repo-index.toml with the shared identical file (drop the repo-specific github name) |
 | 2026-11-30 16:17 | `655e34d` | 39 pass | clean | 47/49 | n/a | 47/49 | 76.4% | 65.3% | 80.8% | 68.4% | PR #77 merged Nov 30: Make the ed stand-in unit test find ed on PATH instead of /usr/bin/ed |
 | 2026-11-30 16:22 | `7fd454d` | 39 pass | clean | 47/49 | n/a | 47/49 | 76.4% | 65.3% | 80.8% | 68.4% | PR #78 merged Nov 30: Declare rust-version 1.88 in Cargo.toml |
+| 2026-11-30 16:29 | `8864967` | 40 pass | clean | 47/49 | n/a | 47/49 | 76.4% | 65.3% | 80.8% | 68.3% | PR #79 merged Nov 30: Create a new -o output file with mode 0600 like GNU patch |
 
 ## Upstream C bugs fixed
 
