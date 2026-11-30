@@ -1949,11 +1949,15 @@ impl Engine<'_> {
                 )
             })?;
         }
-        OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(path)
+        // GNU writes -o to a temp file created with mode 0600. The output
+        // name is not the input name, so that mode is left alone. A file
+        // that already exists keeps its mode.
+        let mut opts = OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        if !path.exists() {
+            opts.mode(0o600);
+        }
+        opts.open(path)
             .map_err(|err| {
                 format!(
                     "Can't create file {} : {}",
@@ -2827,6 +2831,55 @@ No file to patch.  Skipping patch.
         let (status, output) = run(&[]);
         assert_eq!(status, 0, "{output}");
         assert_eq!(output, "patching file - (read from f)\none\ntwo\nthree\n");
+    }
+
+    #[test]
+    fn new_output_file_is_mode_0600() {
+        let _lock = cwd_lock().lock().unwrap_or_else(|err| err.into_inner());
+        let root = std::env::temp_dir().join(format!("patch-rs-o-mode-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let _tmp = TmpGuard(root.clone());
+        let original = std::env::current_dir().unwrap();
+        let _cwd = CwdGuard(original);
+        std::env::set_current_dir(&root).unwrap();
+
+        let patch = root.join("p.diff");
+        fs::write(&patch, "--- f\n+++ f\n@@ -1,3 +1,3 @@\n 1\n-2\n+X\n 3\n").unwrap();
+        fs::write(root.join("f"), "1\n2\n3\n").unwrap();
+
+        let mode_of = |name: &str| {
+            use std::os::unix::fs::PermissionsExt;
+            fs::metadata(root.join(name)).unwrap().permissions().mode() & 0o777
+        };
+
+        let (status, output) = apply_in_dir(&patch, &["-o", "out"]);
+        assert_eq!(status, 0, "{output}");
+        assert_eq!(output, "patching file out (read from f)\n");
+        assert_eq!(mode_of("out"), 0o600);
+        assert_eq!(fs::read(root.join("out")).unwrap(), b"1\nX\n3\n");
+
+        set_mode(&root.join("f"), 0o755);
+        let _ = fs::remove_file(root.join("out"));
+        let (status, output) = apply_in_dir(&patch, &["-o", "out"]);
+        assert_eq!(status, 0, "{output}");
+        assert_eq!(mode_of("out"), 0o600);
+        assert_eq!(mode_of("f"), 0o755);
+
+        let bad = root.join("bad.diff");
+        fs::write(&bad, "--- f\n+++ f\n@@ -1,3 +1,3 @@\n 1\n-9\n+X\n 3\n").unwrap();
+        let _ = fs::remove_file(root.join("out"));
+        let (status, output) = apply_in_dir(&bad, &["-o", "out"]);
+        assert_eq!(status, 1, "{output}");
+        assert!(output.contains("Hunk #1 FAILED at 1.\n"), "{output}");
+        assert_eq!(mode_of("out"), 0o600);
+
+        fs::write(root.join("out"), "x\n").unwrap();
+        set_mode(&root.join("out"), 0o664);
+        let (status, output) = apply_in_dir(&patch, &["-o", "out"]);
+        assert_eq!(status, 0, "{output}");
+        assert_eq!(mode_of("out"), 0o664);
+        assert_eq!(fs::read(root.join("out")).unwrap(), b"1\nX\n3\n");
     }
 
     #[test]
