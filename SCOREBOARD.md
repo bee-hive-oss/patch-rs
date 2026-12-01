@@ -63,6 +63,7 @@ Coverage columns added 2026-11-26. New rows include C lines %, C branches %, Rus
 | 2026-12-01 13:48 | `50c0d4b` | 45 pass | clean | 47/49 | 21/21 | 47/49 | 76.5% | 65.4% | 80.6% | 68.4% | PR #87 merged Dec 1: Grok PRs must not edit SCOREBOARD.md (add protected AGENTS.md with the rule) |
 | 2026-12-01 13:48 | `c4a0ca9` | 45 pass | clean | 47/49 | 24/24 | 47/49 | 76.5% | 65.4% | 80.6% | 68.4% | PR #88 merged Dec 1: Starter cases for backups: -b, -V numbered, and -B/-z (edits protected tests/) |
 | 2026-12-01 13:48 | `bed8452` | 45 pass | clean | 47/49 | 28/28 | 47/49 | 76.5% | 65.4% | 80.6% | 68.4% | PR #89 merged Dec 1: Starter cases for git diffs: rename, copy, new file mode, and delete (edits protected tests/) |
+| 2026-12-01 13:49 | `e7e0590` | 45 pass | clean | 47/49 | 29/29 | 47/49 | 76.5% | 65.4% | 80.6% | 68.4% | PR #90 merged Dec 1: Starter case for the mode of a new -o output file (edits protected tests/) |
 
 ## Upstream C bugs fixed
 
