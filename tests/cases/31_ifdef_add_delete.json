@@ -1,0 +1,10 @@
+{
+  "args": [
+    "-D",
+    "FOO"
+  ],
+  "files": {
+    "a.txt": "one\ntwo\nthree\nfour\n"
+  },
+  "stdin": "--- a.txt\n+++ a.txt\n@@ -1,4 +1,4 @@\n one\n+NEW\n two\n-three\n four\n"
+}
