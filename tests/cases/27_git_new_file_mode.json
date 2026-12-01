@@ -1,0 +1,7 @@
+{
+  "args": [
+    "-p1"
+  ],
+  "files": {},
+  "stdin": "diff --git a/run.sh b/run.sh\nnew file mode 100755\n--- /dev/null\n+++ b/run.sh\n@@ -0,0 +1 @@\n+echo hi\n"
+}

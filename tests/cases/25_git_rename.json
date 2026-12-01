@@ -1,0 +1,9 @@
+{
+  "args": [
+    "-p1"
+  ],
+  "files": {
+    "a.txt": "one\ntwo\nthree\n"
+  },
+  "stdin": "diff --git a/a.txt b/b.txt\nsimilarity index 100%\nrename from a.txt\nrename to b.txt\n"
+}
