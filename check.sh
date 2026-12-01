@@ -7,9 +7,13 @@
 #   3) cargo build --release
 #   4) tests/run_gnu_testsuite.sh against real GNU patch 2.8.1 (self-check:
 #      exactly the upstream XFAIL_TESTS may fail)
-#   5) tests/run_gnu_testsuite.sh against target/release/patch
+#   5) tests/diff_harness.py with GNU patch 2.8.1 as both reference and
+#      candidate (self-check: every starter case in tests/cases must pass)
+#   6) tests/run_gnu_testsuite.sh against target/release/patch
+#   7) tests/diff_harness.py with GNU patch 2.8.1 as the reference and
+#      target/release/patch as the candidate (every starter case must pass)
 #
-# The port is not finished, so step 5 does not require 49/49. It requires
+# The port is not finished, so step 6 does not require 49/49. It requires
 # no regressions: every test listed in tests/gnu_baseline_passing.txt must
 # still pass. Fixing a test is reported but does not raise the bar on its
 # own; add the test to the baseline file in the same PR (owner review).
@@ -37,7 +41,7 @@ BASELINE="$ROOT/tests/gnu_baseline_passing.txt"
 UPSTREAM_XFAIL="context-format dash-o-append"
 
 usage() {
-	sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'
+	sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 for arg in "$@"; do
@@ -121,6 +125,25 @@ self_check() {
 		echo "self-check: GNU patch 2.8.1 should fail exactly [$want], got [$got]" >&2
 		exit 1
 	fi
+	log "diff_harness.py --ref $GNU_PATCH --cand $GNU_PATCH (starter cases self-check)"
+	run_harness "$GNU_PATCH"
+}
+
+# Run the starter cases in tests/cases against $1 with $GNU_PATCH as the
+# reference. Prints the SCOREBOARD: line and fails on any non-zero exit.
+run_harness() {
+	hout=$(mktemp)
+	hrc=0
+	python3 "$ROOT/tests/diff_harness.py" --ref "$GNU_PATCH" --cand "$1" >"$hout" 2>&1 || hrc=$?
+	score=$(grep '^SCOREBOARD:' "$hout" | tail -n 1 || true)
+	if [ "$hrc" -ne 0 ]; then
+		cat "$hout" >&2
+		rm -f "$hout"
+		echo "starter cases failed for $1 (diff_harness.py exit $hrc)" >&2
+		exit 1
+	fi
+	rm -f "$hout"
+	echo "${score:-diff_harness.py printed no SCOREBOARD: line}"
 }
 
 port_check() {
@@ -154,6 +177,8 @@ port_check() {
 		echo "regressions against tests/gnu_baseline_passing.txt: $regressed" >&2
 		exit 1
 	fi
+	log "diff_harness.py --ref $GNU_PATCH --cand $cand (starter cases)"
+	run_harness "$cand"
 }
 
 log "patch-rs check (self_check=${SELF_CHECK}) in $ROOT"
