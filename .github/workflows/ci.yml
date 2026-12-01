@@ -17,8 +17,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
-      PATCH_VERSION: "2.8"
-      PATCH_SHA256: 308a4983ff324521b9b21310bfc2398ca861798f02307c79eb99bb0e0d2bf980
+      PATCH_VERSION: "2.8.1"
+      PATCH_SHA256: 0f7b43c7ea450c5d3e9eaf8301177628bc0171d580b2bd6a72822409767144ff
       RUST_TOOLCHAIN: stable
       CARGO_TERM_COLOR: never
       HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -116,8 +116,8 @@ jobs:
     timeout-minutes: 40
     continue-on-error: true
     env:
-      PATCH_VERSION: "2.8"
-      PATCH_SHA256: 308a4983ff324521b9b21310bfc2398ca861798f02307c79eb99bb0e0d2bf980
+      PATCH_VERSION: "2.8.1"
+      PATCH_SHA256: 0f7b43c7ea450c5d3e9eaf8301177628bc0171d580b2bd6a72822409767144ff
       LLVM_COV_VERSION: "0.9.2"
       LLVM_COV_SHA256: 1e0ed5c64f11e9217f7b9d7c776b3125eab26f27d49313919c909881a2fc7cff
       GCOVR_VERSION: "8.8"
@@ -243,7 +243,7 @@ jobs:
               "run_id": int(os.environ["GITHUB_RUN_ID"]),
               "run_attempt": int(os.environ["GITHUB_RUN_ATTEMPT"]),
               "c": {
-                  "tool": "GNU patch 2.8",
+                  "tool": "GNU patch 2.8.1",
                   "scope": "src/ only, gnulib excluded",
                   "suite": "make check",
                   "suite_exit": rc("c-suite.rc"),
