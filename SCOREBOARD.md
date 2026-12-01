@@ -60,6 +60,7 @@ Coverage columns added 2026-11-26. New rows include C lines %, C branches %, Rus
 | 2026-12-01 08:40 | `c08bd34` | 45 pass | clean | 47/49 | n/a | 47/49 | 76.5% | 65.4% | 80.6% | 68.4% | PR #85 merged Dec 1: Warn about a dangerous file name in the fallback pick like GNU patch 2.8.1 (follow-up to #17) |
 | 2026-12-01 13:48 | `57c0b43` | 45 pass | clean | 47/49 | 21/21 | 47/49 | 76.5% | 65.4% | 80.6% | 68.4% | PR #86 merged Dec 1: Run the starter-case harness from check.sh (edits protected check.sh) |
 | 2026-12-01 13:49 | `b9543da` | 45 pass | clean | 47/49 | 33/33 | 47/49 | 76.5% | 65.4% | 80.6% | 68.4% | PR #92 merged Dec 1: Starter cases for --merge: merge and diff3 conflict output (edits protected tests/) |
+| 2026-12-01 13:48 | `50c0d4b` | 45 pass | clean | 47/49 | 21/21 | 47/49 | 76.5% | 65.4% | 80.6% | 68.4% | PR #87 merged Dec 1: Grok PRs must not edit SCOREBOARD.md (add protected AGENTS.md with the rule) |
 
 ## Upstream C bugs fixed
 
