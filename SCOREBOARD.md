@@ -58,6 +58,7 @@ Coverage columns added 2026-11-26. New rows include C lines %, C branches %, Rus
 | 2026-11-30 16:40 | `cd6c050` | 43 pass | clean | 47/49 | n/a | 47/49 | 76.4% | 65.3% | 80.3% | 68.1% | PR #81 merged Nov 30: Match GNU patch for -D NAME on file creates and whole-file deletes |
 | 2026-11-30 16:45 | `cc2af4c` | 44 pass | clean | 47/49 | n/a | 47/49 | 76.4% | 65.3% | 80.4% | 68.1% | PR #82 merged Nov 30: Let --dry-run apply several patches to one file in order (upstream GNU patch bug, intentional divergence) |
 | 2026-12-01 08:40 | `c08bd34` | 45 pass | clean | 47/49 | n/a | 47/49 | 76.5% | 65.4% | 80.6% | 68.4% | PR #85 merged Dec 1: Warn about a dangerous file name in the fallback pick like GNU patch 2.8.1 (follow-up to #17) |
+| 2026-12-01 13:48 | `57c0b43` | 45 pass | clean | 47/49 | 21/21 | 47/49 | 76.5% | 65.4% | 80.6% | 68.4% | PR #86 merged Dec 1: Run the starter-case harness from check.sh (edits protected check.sh) |
 
 ## Upstream C bugs fixed
 
