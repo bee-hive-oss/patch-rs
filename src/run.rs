@@ -725,12 +725,24 @@ impl Engine<'_> {
                 Some(i) => stats[i].kind == patch_type,
                 None => true,
             };
+            // GNU patch 2.8.1 (CVE-2026-115207 fix) checks the fallback
+            // name with name_is_valid before maybe_reverse on every patch,
+            // and that check comes first in its condition, so a rejected
+            // fallback name warns once and skips maybe_reverse even when the
+            // picked file is fine (GNU bad-filenames, `--- f` / `+++ ../g`).
+            let fallback_ok = match i0 {
+                Some(fallback) => {
+                    let name = slots[fallback].as_deref().unwrap_or("");
+                    self.name_is_valid(name, &mut warned)
+                }
+                None => false,
+            };
             // A reversed delete of a missing file would create it
             // (CVE-2026-115207). Reject that name before maybe_reverse, and
-            // only when the reversal would adopt it. An ordinary edit whose
-            // other name is `..` or absolute stays on the best_name path
-            // (GNU bad-filenames, `--- f` / `+++ ../g`).
+            // only when the reversal would adopt it. This #17 guard stays as
+            // it was; the fallback check above already covers it today.
             if let Some(fallback) = i0
+                && fallback_ok
                 && (chosen.is_none() || type_ok)
             {
                 let idx = chosen.unwrap_or(fallback);
@@ -2715,19 +2727,87 @@ No file to patch.  Skipping patch.
         assert!(!output.contains("patching file"));
 
         // GNU bad-filenames: `+++ ../g` on a normal edit is not a create.
+        // GNU patch 2.8.1 still warns about the fallback name first (#32).
         let edit = root.join("edit.diff");
         fs::write(&edit, "--- f\n+++ ../g\n@@ -1 +1 @@\n-1\n+1\n").unwrap();
         let (status, output) = apply_in_dir(&edit, &["-f", "-p0", "--dry-run"]);
         assert_eq!(status, 1, "{output}");
-        assert!(!output.contains("dangerous"), "{output}");
-        assert!(output.contains("can't find file to patch"));
+        assert!(output.starts_with("Ignoring potentially dangerous file name ../g\ncan't find file to patch"), "{output}");
         assert!(!root.join("g").exists());
 
         fs::write(work.join("f"), "1\n").unwrap();
         let (status, output) = apply_in_dir(&edit, &["-f", "-p0", "--dry-run"]);
         assert_eq!(status, 0, "{output}");
-        assert_eq!(output, "checking file f\n");
+        assert_eq!(output, "Ignoring potentially dangerous file name ../g\nchecking file f\n");
         assert_eq!(fs::read(work.join("f")).unwrap(), b"1\n");
+        assert!(!root.join("g").exists());
+    }
+
+    /// #32: GNU patch 2.8.1 runs name_is_valid on the fallback name before
+    /// maybe_reverse for every patch. Both forms of the ticket proof, byte
+    /// for byte against GNU patch 2.8.1, plus one warning per name.
+    #[test]
+    fn fallback_name_is_checked_like_gnu_281() {
+        let _lock = cwd_lock().lock().unwrap_or_else(|err| err.into_inner());
+
+        let root = std::env::temp_dir().join(format!("patch-rs-fallback-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let work = root.join("w");
+        fs::create_dir_all(&work).unwrap();
+        let original = std::env::current_dir().unwrap();
+        let _tmp = TmpGuard(root.clone());
+        let _cwd = CwdGuard(original);
+        std::env::set_current_dir(&work).unwrap();
+
+        let patch = root.join("d.diff");
+        fs::write(&patch, "--- f\n+++ ../g\n@@ -1 +1 @@\n-1\n+1\n").unwrap();
+
+        let (status, output) = apply_in_dir(&patch, &["-f", "-p0", "--dry-run"]);
+        assert_eq!(
+            output,
+            "\
+Ignoring potentially dangerous file name ../g
+can't find file to patch at input line 3
+Perhaps you used the wrong -p or --strip option?
+The text leading up to this was:
+--------------------------
+|--- f
+|+++ ../g
+--------------------------
+No file to patch.  Skipping patch.
+1 out of 1 hunk ignored
+"
+        );
+        assert_eq!(status, 1);
+
+        fs::write(work.join("f"), "1\n").unwrap();
+        let (status, output) = apply_in_dir(&patch, &["-f", "-p0", "--dry-run"]);
+        assert_eq!(
+            output,
+            "Ignoring potentially dangerous file name ../g\nchecking file f\n"
+        );
+        assert_eq!(status, 0);
+        assert_eq!(fs::read(work.join("f")).unwrap(), b"1\n");
+
+        // Two patches in one input: the warning repeats per patch, once each.
+        fs::write(work.join("h"), "1\n").unwrap();
+        let two = root.join("two.diff");
+        fs::write(
+            &two,
+            "--- f\n+++ ../g\n@@ -1 +1 @@\n-1\n+1\n--- h\n+++ ../g\n@@ -1 +1 @@\n-1\n+1\n",
+        )
+        .unwrap();
+        let (status, output) = apply_in_dir(&two, &["-f", "-p0", "--dry-run"]);
+        assert_eq!(
+            output,
+            "\
+Ignoring potentially dangerous file name ../g
+checking file f
+Ignoring potentially dangerous file name ../g
+checking file h
+"
+        );
+        assert_eq!(status, 0);
         assert!(!root.join("g").exists());
     }
 
