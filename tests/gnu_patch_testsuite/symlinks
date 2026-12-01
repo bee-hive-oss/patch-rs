@@ -1,4 +1,4 @@
-# Copyright 2010-2025 Free Software Foundation, Inc.
+# Copyright 2010-2026 Free Software Foundation, Inc.
 #
 # Copying and distribution of this file, with or without modification,
 # in any medium, are permitted without royalty provided the copyright
@@ -434,4 +434,24 @@ ncheck 'ln -sf d l'
 
 check 'patch -p1 -i l/ab.diff' <<EOF
 patching file foo
+EOF
+
+cat > wrong-base.diff <<EOF
+--- d1/link/target
++++ d1/link/target
+@@ -1 +1 @@
+-old
++new
+EOF
+
+mkdir -p sub d1
+echo old > sub/target
+ln -s "$PWD/sub" d1/link
+
+check 'patch -p0 < wrong-base.diff' <<EOF
+patching file d1/link/target
+EOF
+
+check 'cat sub/target' <<EOF
+new
 EOF

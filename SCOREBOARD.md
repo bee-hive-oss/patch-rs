@@ -4,17 +4,17 @@ How far the Rust port is, measured after merges to `main`. Rows are only ever
 added at the bottom, never edited or removed, so the history stays readable.
 
 Each row is measured from a clean clone in a rootless Podman image (Rust
-1.100.0, GNU patch 2.8 built from GNU's checksummed tarball, no network):
+1.100.0, GNU patch 2.8.1 built from GNU's checksummed tarball, no network):
 
 - **Cargo tests**: unit tests passing in `cargo test`.
 - **Clippy**: `cargo clippy --all-targets -- -D warnings`.
-- **Self-check**: `tests/run_gnu_testsuite.sh` run against real GNU patch 2.8,
-  which proves the yardstick. GNU patch 2.8 itself scores 47/49: upstream
+- **Self-check**: `tests/run_gnu_testsuite.sh` run against real GNU patch 2.8.1,
+  which proves the yardstick. GNU patch 2.8.1 itself scores 47/49: upstream
   marks `dash-o-append` and `context-format` as expected failures
   (`XFAIL_TESTS` in `tests/gnu_patch_testsuite/Makefile.am`), and the
   script counts them as failures.
 - **Starter cases**: patch-rs has no starter-case harness yet, so this is `n/a`.
-- **GNU patch testsuite**: the official GNU patch 2.8 suite
+- **GNU patch testsuite**: the official GNU patch 2.8.1 suite
   (`tests/run_gnu_testsuite.sh`) run against `target/release/patch`.
 
 | Date (CT) | Commit | Cargo tests | Clippy | Self-check | Starter cases | GNU patch testsuite | Note |
@@ -67,6 +67,14 @@ upstream bug report when one exists. Rows are only ever added at the
 bottom, never edited or removed.
 
 Count so far: 0.
+
+Yardstick moved from the older 2.8 release to GNU patch 2.8.1 in #31. GNU
+patch 2.8.1 already fixes #17, #18 and #20, so against a 2.8.1 yardstick they
+are normal parity work, not upstream C bugs fixed. #19 (normal diff `3d2`
+followed by a lone dot) still hangs in real GNU patch 2.8.1 (checked with
+`timeout 5`, status 124), so it can still count as an upstream C bug. With the
+2.8.1 suite in place, the #20 absolute in-tree symlink case is part of the
+official `symlinks` script.
 
 | Date (CT) | Commit | GNU version | Bug | Proof test | Upstream report |
 |---|---|---|---|---|---|

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run the GNU patch 2.8 test suite against this project's patch binary.
+# Run the GNU patch 2.8.1 test suite against this project's patch binary.
 # Prints one "passed/total" line. Every script in the upstream TESTS list
 # counts toward total, including scripts that fail before any check runs.
 

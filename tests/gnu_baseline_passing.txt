@@ -1,9 +1,11 @@
-# GNU patch 2.8 suite tests patch-rs must keep passing (./check.sh fails on
+# GNU patch 2.8.1 suite tests patch-rs must keep passing (./check.sh fails on
 # any regression). Append a test here in the PR that makes it pass.
-# Baseline: 44/49, measured on Rust 1.100.0 from a clean release build.
+# Baseline: 44/49 on the older 2.8 suite, measured on Rust 1.100.0 from a
+# clean release build. Moved to the GNU patch 2.8.1 suite in #31.
+# bad-filenames is left out until the dangerous file name warning ticket (#32)
+# lands; the owner adds it back in that ticket's PR.
 asymmetric-hunks
 backup-prefix-suffix
-bad-filenames
 bad-usage
 concat-git-diff
 copy-rename

@@ -5,7 +5,7 @@
 #   1) cargo test
 #   2) cargo clippy --all-targets -- -D warnings
 #   3) cargo build --release
-#   4) tests/run_gnu_testsuite.sh against real GNU patch 2.8 (self-check:
+#   4) tests/run_gnu_testsuite.sh against real GNU patch 2.8.1 (self-check:
 #      exactly the upstream XFAIL_TESTS may fail)
 #   5) tests/run_gnu_testsuite.sh against target/release/patch
 #
@@ -16,10 +16,10 @@
 #
 # Usage:
 #   ./check.sh              build patch-rs and prove it against the GNU suite
-#   ./check.sh --self-check prove only the harness against GNU patch 2.8
+#   ./check.sh --self-check prove only the harness against GNU patch 2.8.1
 #
 # GNU_PATCH names the reference binary (default /usr/local/bin/patch, which
-# must report GNU patch 2.8). If cargo is not on PATH, everything runs in a
+# must report GNU patch 2.8.1). If cargo is not on PATH, everything runs in a
 # rootless podman container built from ./Containerfile. No root needed.
 
 set -eu
@@ -30,10 +30,10 @@ cd "$ROOT"
 SELF_CHECK=0
 IN_CONTAINER=0
 GNU_PATCH=${GNU_PATCH:-/usr/local/bin/patch}
-GNU_PATCH_VERSION="GNU patch 2.8"
+GNU_PATCH_VERSION="GNU patch 2.8.1"
 BASELINE="$ROOT/tests/gnu_baseline_passing.txt"
 # tests/gnu_patch_testsuite/Makefile.am XFAIL_TESTS (non-Haiku): GNU patch
-# 2.8 itself fails these.
+# 2.8.1 itself fails these.
 UPSTREAM_XFAIL="context-format dash-o-append"
 
 usage() {
@@ -118,7 +118,7 @@ self_check() {
 	echo "GNU_PATCH_SELFCHECK: ${tally%/*} / ${tally#*/} passing"
 	rm -f "$out"
 	if [ "$got" != "$want" ]; then
-		echo "self-check: GNU patch 2.8 should fail exactly [$want], got [$got]" >&2
+		echo "self-check: GNU patch 2.8.1 should fail exactly [$want], got [$got]" >&2
 		exit 1
 	fi
 }
