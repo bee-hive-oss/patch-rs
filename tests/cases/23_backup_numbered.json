@@ -1,0 +1,12 @@
+{
+  "args": [
+    "-b",
+    "-V",
+    "numbered"
+  ],
+  "files": {
+    "a.txt": "one\ntwo\nthree\n",
+    "a.txt.~1~": "old\n"
+  },
+  "stdin": "--- a.txt\n+++ a.txt\n@@ -1,3 +1,3 @@\n one\n-two\n+TWO\n three\n"
+}
