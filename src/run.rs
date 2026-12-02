@@ -8,7 +8,7 @@
 
 use crate::apply::{self, ApplyError, RejectNames, RejectStyle, format_reject_hunk};
 use crate::cli::{
-    self, BackupType, ConflictStyle, EXIT_FAILURE, ForcedDiff, Options, ReadOnly, RejectFormat,
+    self, BackupType, ConflictStyle, EXIT_FAILURE, Options, ReadOnly, RejectFormat,
     Verbosity,
 };
 use crate::diff::{self, DiffKind, FilePatch, Hunk, strip_name};
@@ -207,10 +207,12 @@ impl<'a> Engine<'a> {
             return Err(format!("patch line {line} contains NUL byte"));
         }
         let need_header = self.opt.original.is_none() && !self.opt.posix;
-        let force_normal = self.opt.forced_diff == ForcedDiff::Normal;
-        let force_ed = self.opt.forced_diff == ForcedDiff::Ed;
-        let parsed =
-            diff::parse_patch_ex(&input, need_header, force_normal, force_ed, self.opt.binary)?;
+        let parsed = diff::parse_patch_ex(
+            &input,
+            need_header,
+            self.opt.forced_diff,
+            self.opt.binary,
+        )?;
         if parsed.files.is_empty() {
             return self.no_files(&input);
         }
@@ -3269,5 +3271,99 @@ Cannot stat file 'a b', skipping backup
 1 out of 1 hunk FAILED -- saving rejects to file 'a b.rej'
 "
         );
+    }
+
+    /// Ticket #102. `-u`/`-c`/`-n`/`-e` reject another plain format. An ed
+    /// script still applies under `-u`, `-c`, and `-n`, matching GNU 2.8.1.
+    #[test]
+    fn forced_format_flags_match_gnu_281() {
+        let _lock = cwd_lock().lock().unwrap_or_else(|err| err.into_inner());
+        let root = std::env::temp_dir().join(format!("patch-rs-force-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let _tmp = TmpGuard(root.clone());
+        let original = std::env::current_dir().unwrap();
+        let _cwd = CwdGuard(original);
+        std::env::set_current_dir(&root).unwrap();
+
+        let unified = "\
+--- a.txt
++++ a.txt
+@@ -1,3 +1,3 @@
+ one
+-two
++TWO
+ three
+";
+        let context = "\
+*** a.txt
+--- a.txt
+***************
+*** 1,3 ****
+  one
+! two
+  three
+--- 1,3 ----
+  one
+! TWO
+  three
+";
+        let normal = "\
+2c2
+< two
+---
+> TWO
+";
+        let ed = "\
+2c
+TWO
+.
+w
+q
+";
+        let patches = [("u.diff", unified), ("ctx.diff", context), ("n.diff", normal), ("e.diff", ed)];
+        for (name, body) in patches {
+            fs::write(root.join(name), body).unwrap();
+        }
+
+        let reject = [
+            ("-c", "u.diff"),
+            ("-u", "ctx.diff"),
+            ("-n", "u.diff"),
+            ("-e", "u.diff"),
+            ("-u", "n.diff"),
+            ("-c", "n.diff"),
+            ("-n", "ctx.diff"),
+            ("-e", "ctx.diff"),
+            ("-e", "n.diff"),
+        ];
+        for (flag, name) in reject {
+            fs::write(root.join("f.txt"), "one\ntwo\nthree\n").unwrap();
+            let (status, output) = apply_in_dir(&root.join(name), &[flag, "f.txt"]);
+            assert_eq!(status, 2, "{flag} {name}: {output}");
+            assert_eq!(output, "", "{flag} {name} wrote {output:?}");
+            assert_eq!(fs::read(root.join("f.txt")).unwrap(), b"one\ntwo\nthree\n");
+        }
+
+        let accept = [
+            ("-u", "u.diff", true),
+            ("-c", "ctx.diff", true),
+            ("-n", "n.diff", true),
+            ("-e", "e.diff", false),
+            ("-u", "e.diff", false),
+            ("-c", "e.diff", false),
+            ("-n", "e.diff", false),
+        ];
+        for (flag, name, says_patching) in accept {
+            fs::write(root.join("f.txt"), "one\ntwo\nthree\n").unwrap();
+            let (status, output) = apply_in_dir(&root.join(name), &[flag, "f.txt"]);
+            assert_eq!(status, 0, "{flag} {name}: {output}");
+            assert_eq!(fs::read(root.join("f.txt")).unwrap(), b"one\nTWO\nthree\n");
+            if says_patching {
+                assert_eq!(output, "patching file f.txt\n", "{flag} {name}: {output}");
+            } else {
+                assert_eq!(output, "", "{flag} {name}: {output}");
+            }
+        }
     }
 }

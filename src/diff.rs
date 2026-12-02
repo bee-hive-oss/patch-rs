@@ -3,6 +3,8 @@
 //! Hunks are stored in the same internal shape GNU patch uses: a `*` header,
 //! the old lines, a `=` separator, the new lines, and a `^` stopper.
 
+use crate::cli::ForcedDiff;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DiffKind {
     Unified,
@@ -162,15 +164,14 @@ struct SrcLine {
 
 /// `need_header` matches GNU `there_is_another_patch`: a bare ed or normal
 /// script is garbage unless `-e`/`-n`, an explicit filename, or POSIX mode
-/// already supplied the name. `force_normal` and `force_ed` are `-n` and `-e`.
+/// already supplied the name. `forced` is `-u`, `-c`, `-n`, or `-e`.
 pub fn parse_patch_ex(
     input: &[u8],
     mut need_header: bool,
-    force_normal: bool,
-    force_ed: bool,
+    forced: ForcedDiff,
     binary: bool,
 ) -> Result<Parsed, String> {
-    if force_normal || force_ed {
+    if matches!(forced, ForcedDiff::Normal | ForcedDiff::Ed) {
         need_header = false;
     }
     let lines = split_lines(input);
@@ -187,7 +188,7 @@ pub fn parse_patch_ex(
         if lines[index..].iter().all(|line| line.raw.is_empty()) {
             break;
         }
-        let (file, next) = parse_one(&lines, index, need_header, force_normal, force_ed, binary)?;
+        let (file, next) = parse_one(&lines, index, need_header, forced, binary)?;
         if file.is_none() && files.is_empty() {
             return Ok(Parsed {
                 files,
@@ -255,15 +256,25 @@ fn starts_with(line: &SrcLine, prefix: &str) -> bool {
 }
 
 pub fn parse_patch(input: &[u8]) -> Result<Parsed, String> {
-    parse_patch_ex(input, false, false, false, false)
+    parse_patch_ex(input, false, ForcedDiff::Unspecified, false)
+}
+
+/// GNU `intuit_diff_type` only keeps a hunk whose kind matches `-u`/`-c`/`-n`/`-e`.
+fn force_accepts(forced: ForcedDiff, kind: DiffKind) -> bool {
+    match forced {
+        ForcedDiff::Unspecified => true,
+        ForcedDiff::Unified => matches!(kind, DiffKind::Unified | DiffKind::GitBinary),
+        ForcedDiff::Context => matches!(kind, DiffKind::Context | DiffKind::NewContext),
+        ForcedDiff::Normal => kind == DiffKind::Normal,
+        ForcedDiff::Ed => kind == DiffKind::Ed,
+    }
 }
 
 fn parse_one(
     lines: &[SrcLine],
     start: usize,
     mut need_header: bool,
-    _force_normal: bool,
-    force_ed: bool,
+    forced: ForcedDiff,
     binary: bool,
 ) -> Result<(Option<FilePatch>, usize), String> {
     let mut index = start;
@@ -286,6 +297,8 @@ fn parse_one(
     let mut hunks = Vec::new();
     let mut ed_script = Vec::new();
     let mut saw_header = false;
+    // First ed command. GNU still returns an ed script at EOF under `-u`/`-c`/`-n`.
+    let mut ed_at: Option<usize> = None;
     // GNU records this from Index, ---, +++, the first ed/normal command,
     // and the context range line. The last of those wins. `--binary` clears it.
     let mut strip_cr = false;
@@ -421,7 +434,7 @@ fn parse_one(
             continue;
         }
         if trimmed.starts_with("@@ -") {
-            if need_header {
+            if need_header || !force_accepts(forced, DiffKind::Unified) {
                 index += 1;
                 continue;
             }
@@ -440,6 +453,7 @@ fn parse_one(
         }
         if is_star_separator(&trimmed)
             && !need_header
+            && force_accepts(forced, DiffKind::Context)
             && let Some(next) = lines.get(index + 1)
         {
             let (next_indent, _) = line_indent(&next.raw);
@@ -453,7 +467,10 @@ fn parse_one(
                 break;
             }
         }
-        if !need_header && is_normal_command(trimmed.as_bytes()) {
+        if !need_header
+            && force_accepts(forced, DiffKind::Normal)
+            && is_normal_command(trimmed.as_bytes())
+        {
             // `3d2` is a normal command, not an ed command letter. A later
             // lone `.` must not select ed (GNU `first_ed_command_letter`).
             // Real ed commands are recognized below.
@@ -463,15 +480,20 @@ fn parse_one(
                 break;
             }
         }
-        if !need_header && force_ed && is_ed_command(trimmed.as_bytes()) {
-            strip_cr = line_has_cr(line);
-            kind = Some(DiffKind::Ed);
-            break;
-        }
-        if !need_header && is_ed_command(trimmed.as_bytes()) && looks_ed_body(lines, index) {
-            strip_cr = line_has_cr(line);
-            kind = Some(DiffKind::Ed);
-            break;
+        if !need_header && is_ed_command(trimmed.as_bytes()) {
+            if ed_at.is_none() {
+                ed_at = Some(index);
+            }
+            // `-e` accepts the first ed command. Without a force flag, a normal
+            // command followed by a lone dot is not an ed script.
+            if force_accepts(forced, DiffKind::Ed) {
+                let forced_ed = matches!(forced, ForcedDiff::Ed);
+                if forced_ed || looks_ed_body(lines, index) {
+                    strip_cr = line_has_cr(line);
+                    kind = Some(DiffKind::Ed);
+                    break;
+                }
+            }
         }
         if trimmed.starts_with("diff ") {
             saw_header = true;
@@ -486,7 +508,13 @@ fn parse_one(
     }
 
     if kind.is_none() {
-        if extended || git {
+        if let Some(at) = ed_at.filter(|_| !matches!(forced, ForcedDiff::Unspecified)) {
+            // `intuit_diff_type` returns ED_DIFF at EOF when an ed command was
+            // seen, before the extended-header fallback, for every diff_type.
+            strip_cr = line_has_cr(&lines[at]);
+            index = at;
+            kind = Some(DiffKind::Ed);
+        } else if extended || git {
             kind = Some(DiffKind::Unified);
         } else if saw_header {
             // Headers without a hunk are still a (empty) diff when they came
@@ -2168,8 +2196,63 @@ mod tests {
         let parsed = parse_patch(b"3d2\n.\n").unwrap();
         assert!(parsed.files.is_empty());
         assert!(parsed.only_garbage);
-        let forced = parse_patch_ex(b"3d2\n.\n", false, false, true, false).unwrap();
+        let forced = parse_patch_ex(b"3d2\n.\n", false, crate::cli::ForcedDiff::Ed, false).unwrap();
         assert!(forced.files.is_empty());
         assert!(forced.only_garbage);
+    }
+
+    fn assert_garbage(input: &[u8], forced: ForcedDiff) {
+        let parsed = parse_patch_ex(input, false, forced, false).unwrap();
+        assert!(parsed.files.is_empty(), "{forced:?} parsed a file");
+        assert!(parsed.only_garbage, "{forced:?}");
+    }
+
+    /// `-u`/`-c`/`-n`/`-e` keep their own plain format and reject the others.
+    /// GNU 2.8.1 still treats an ed script as an ed script under `-u`, `-c`, and `-n`.
+    #[test]
+    fn forced_diff_accepts_only_its_plain_format() {
+        let unified = b"--- a.txt\n+++ a.txt\n@@ -1,3 +1,3 @@\n one\n-two\n+TWO\n three\n";
+        let context = b"*** foo\n--- foo\n***************\n*** 1 ***\n! old\n--- 1 ---\n! new\n";
+        let normal = b"2c2\n< two\n---\n> TWO\n";
+        let ed = b"2c\nTWO\n.\nw\nq\n";
+
+        let unified_parsed = parse_patch_ex(unified, false, ForcedDiff::Unified, false).unwrap();
+        assert_eq!(unified_parsed.files[0].kind, DiffKind::Unified);
+        assert!(!unified_parsed.files[0].hunks.is_empty());
+        assert_garbage(context, ForcedDiff::Unified);
+        assert_garbage(normal, ForcedDiff::Unified);
+        let ed_as_unified = parse_patch_ex(ed, false, ForcedDiff::Unified, false).unwrap();
+        assert_eq!(ed_as_unified.files[0].kind, DiffKind::Ed);
+
+        let context_parsed = parse_patch_ex(context, false, ForcedDiff::Context, false).unwrap();
+        assert!(matches!(
+            context_parsed.files[0].kind,
+            DiffKind::Context | DiffKind::NewContext
+        ));
+        assert_garbage(unified, ForcedDiff::Context);
+        assert_garbage(normal, ForcedDiff::Context);
+        let ed_as_context = parse_patch_ex(ed, false, ForcedDiff::Context, false).unwrap();
+        assert_eq!(ed_as_context.files[0].kind, DiffKind::Ed);
+
+        let normal_parsed = parse_patch_ex(normal, false, ForcedDiff::Normal, false).unwrap();
+        assert_eq!(normal_parsed.files[0].kind, DiffKind::Normal);
+        assert!(!normal_parsed.files[0].hunks.is_empty());
+        assert_garbage(unified, ForcedDiff::Normal);
+        assert_garbage(context, ForcedDiff::Normal);
+        let ed_as_normal = parse_patch_ex(ed, false, ForcedDiff::Normal, false).unwrap();
+        assert_eq!(ed_as_normal.files[0].kind, DiffKind::Ed);
+
+        let ed_parsed = parse_patch_ex(ed, false, ForcedDiff::Ed, false).unwrap();
+        assert_eq!(ed_parsed.files[0].kind, DiffKind::Ed);
+        assert!(!ed_parsed.files[0].ed_script.is_empty());
+        assert_garbage(unified, ForcedDiff::Ed);
+        assert_garbage(context, ForcedDiff::Ed);
+        assert_garbage(normal, ForcedDiff::Ed);
+
+        // No force flag still accepts every plain format.
+        assert_eq!(parse_patch(unified).unwrap().files[0].kind, DiffKind::Unified);
+        assert_eq!(parse_patch(context).unwrap().files[0].kind, DiffKind::Context);
+        assert_eq!(parse_patch(normal).unwrap().files[0].kind, DiffKind::Normal);
+        assert_eq!(parse_patch(ed).unwrap().files[0].kind, DiffKind::Ed);
     }
 }
