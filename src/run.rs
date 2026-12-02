@@ -47,6 +47,8 @@ struct Engine<'a> {
     /// Unit tests set this so `say` does not write the process stdout.
     /// Cargo's harness prints on that fd while other tests finish.
     capture: Option<Vec<u8>>,
+    /// Patched bytes for `-o -`. Tests capture them here instead of stdout.
+    patched_capture: Option<Vec<u8>>,
     /// Bytes a dry run would have left, keyed by output name. A later patch
     /// in the same run reads these instead of the file still on disk.
     dry_inputs: HashMap<String, InputInfo>,
@@ -130,21 +132,37 @@ struct StatBuf {
 }
 
 pub fn run(opt: &Options) -> i32 {
-    run_engine(opt, None).0
+    run_engine(opt, None, None).0
 }
 
 /// Same as [`run`], but `say` appends to a buffer instead of process stdout.
 #[cfg(test)]
 fn run_captured(opt: &Options) -> (i32, String) {
-    let (status, bytes) = run_engine(opt, Some(Vec::new()));
+    let (status, bytes, _) = run_engine(opt, Some(Vec::new()), None);
     let output = String::from_utf8(bytes.unwrap_or_default())
         .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned());
     (status, output)
 }
 
-fn run_engine(opt: &Options, capture: Option<Vec<u8>>) -> (i32, Option<Vec<u8>>) {
+/// Messages and `-o -` file bytes, each in its own buffer.
+#[cfg(test)]
+fn run_split(opt: &Options) -> (i32, Vec<u8>, Vec<u8>) {
+    let (status, messages, patched) = run_engine(opt, Some(Vec::new()), Some(Vec::new()));
+    (
+        status,
+        patched.unwrap_or_default(),
+        messages.unwrap_or_default(),
+    )
+}
+
+fn run_engine(
+    opt: &Options,
+    capture: Option<Vec<u8>>,
+    patched_capture: Option<Vec<u8>>,
+) -> (i32, Option<Vec<u8>>, Option<Vec<u8>>) {
     let mut engine = Engine::new(opt);
     engine.capture = capture;
+    engine.patched_capture = patched_capture;
     let status = match engine.execute() {
         Ok(code) => code,
         Err(message) => {
@@ -152,7 +170,7 @@ fn run_engine(opt: &Options, capture: Option<Vec<u8>>) -> (i32, Option<Vec<u8>>)
             cli::EXIT_TROUBLE
         }
     };
-    (status, engine.capture)
+    (status, engine.capture, engine.patched_capture)
 }
 
 impl<'a> Engine<'a> {
@@ -171,6 +189,7 @@ impl<'a> Engine<'a> {
             queued_inodes: Vec::new(),
             was_git: false,
             capture: None,
+            patched_capture: None,
             dry_inputs: HashMap::new(),
         }
     }
@@ -223,19 +242,24 @@ impl<'a> Engine<'a> {
                 && let Some(to) = &self.opt.output
             {
                 if self.opt.verbosity != Verbosity::Silent {
+                    let verb = if self.opt.dry_run {
+                        "checking"
+                    } else {
+                        "patching"
+                    };
                     self.say(&format!(
-                        "patching file {} (read from {})\n",
+                        "{verb} file {} (read from {})\n",
                         self.opt.quote(to),
                         self.opt.quote(from)
                     ));
                 }
-                if !self.opt.dry_run {
-                    let data = fs::read(from).unwrap_or_default();
-                    if to == "-" {
-                        self.write_stdout(&data);
-                    } else {
-                        self.write_output_bytes(Path::new(to), &data, None)?;
-                    }
+                // `-o -` still copies to stdout under --dry-run. A named -o
+                // file is left untouched.
+                let data = fs::read(from).unwrap_or_default();
+                if to == "-" {
+                    self.write_patched_stdout(&data);
+                } else if !self.opt.dry_run {
+                    self.write_output_bytes(Path::new(to), &data, None)?;
                 }
             }
             return Ok(0);
@@ -1317,6 +1341,12 @@ impl Engine<'_> {
         applied: &Applied,
     ) -> Result<(), String> {
         let skip = pick.skip || applied.skip;
+        if self.opt.output.as_deref() == Some("-") {
+            // GNU dups stdout for the file and points stdout at stderr, so
+            // the patched bytes stay on the original stdout, dry-run included.
+            self.write_patched_stdout(&applied.output);
+            return Ok(());
+        }
         if self.opt.output.is_some() {
             if let Some(out) = self.outfile.as_mut() {
                 out.write_all(&applied.output)
@@ -1869,6 +1899,10 @@ impl Engine<'_> {
         }
         let data = fs::read(&out_path).unwrap_or_default();
         let _ = fs::remove_file(&out_path);
+        if self.opt.output.as_deref() == Some("-") {
+            self.write_patched_stdout(&data);
+            return Ok(());
+        }
         if self.opt.output.is_some() {
             if let Some(out) = self.outfile.as_mut() {
                 out.write_all(&data)
@@ -2032,8 +2066,30 @@ impl Engine<'_> {
         self.write_stdout(text.as_bytes());
     }
 
+    /// True when `-o -` is in effect. GNU then sends `say` to stderr.
+    fn messages_to_stderr(&self) -> bool {
+        self.opt.output.as_deref() == Some("-")
+    }
+
     fn write_stdout(&mut self, bytes: &[u8]) {
         if let Some(buf) = self.capture.as_mut() {
+            buf.extend_from_slice(bytes);
+            return;
+        }
+        if self.messages_to_stderr() {
+            let mut err = io::stderr().lock();
+            let _ = err.write_all(bytes);
+            let _ = err.flush();
+            return;
+        }
+        let mut out = io::stdout().lock();
+        let _ = out.write_all(bytes);
+        let _ = out.flush();
+    }
+
+    /// Patched file bytes for `-o -`, on the original standard output.
+    fn write_patched_stdout(&mut self, bytes: &[u8]) {
+        if let Some(buf) = self.patched_capture.as_mut() {
             buf.extend_from_slice(bytes);
             return;
         }
@@ -2616,7 +2672,7 @@ fn gnu_temp_label(path: &Path, seq: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::run_captured;
+    use super::{run_captured, run_split};
     use crate::cli::{self, ProcessEnv};
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -2931,20 +2987,91 @@ checking file h
                 "/dev/null".to_string(),
             ]);
             let opt = cli::parse_with(&argv, &clean_env()).unwrap();
-            run_captured(&opt)
+            let (status, patched, messages) = run_split(&opt);
+            (
+                status,
+                String::from_utf8(patched).unwrap(),
+                String::from_utf8(messages).unwrap(),
+            )
         };
-        let (status, output) = run(&[]);
-        assert_eq!(status, 0, "{output}");
-        assert_eq!(output, "patching file - (read from f)\none\ntwo\nthree\n");
+        let (status, patched, messages) = run(&[]);
+        assert_eq!(status, 0, "{messages}");
+        assert_eq!(patched, "one\ntwo\nthree\n");
+        assert_eq!(messages, "patching file - (read from f)\n");
 
-        let (status, output) = run(&["--dry-run"]);
-        assert_eq!(status, 0, "{output}");
-        assert_eq!(output, "patching file - (read from f)\n");
+        let (status, patched, messages) = run(&["--dry-run"]);
+        assert_eq!(status, 0, "{messages}");
+        assert_eq!(patched, "one\ntwo\nthree\n");
+        assert_eq!(messages, "checking file - (read from f)\n");
 
         set_mode(&root.join("f"), 0o444);
-        let (status, output) = run(&[]);
-        assert_eq!(status, 0, "{output}");
-        assert_eq!(output, "patching file - (read from f)\none\ntwo\nthree\n");
+        let (status, patched, messages) = run(&[]);
+        assert_eq!(status, 0, "{messages}");
+        assert_eq!(patched, "one\ntwo\nthree\n");
+        assert_eq!(messages, "patching file - (read from f)\n");
+    }
+
+    #[test]
+    fn dash_o_sends_patched_bytes_to_stdout_and_progress_to_stderr() {
+        let _lock = cwd_lock().lock().unwrap_or_else(|err| err.into_inner());
+        let root = std::env::temp_dir().join(format!("patch-rs-dash-o-hunk-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let _tmp = TmpGuard(root.clone());
+        let original = std::env::current_dir().unwrap();
+        let _cwd = CwdGuard(original);
+        std::env::set_current_dir(&root).unwrap();
+
+        let patch = root.join("u.diff");
+        fs::write(
+            &patch,
+            "--- a.txt\n+++ a.txt\n@@ -1,3 +1,3 @@\n one\n-two\n+TWO\n three\n",
+        )
+        .unwrap();
+        fs::write(root.join("a.txt"), "one\ntwo\nthree\n").unwrap();
+
+        let run = || {
+            let opt = cli::parse_with(
+                &[
+                    "patch".to_string(),
+                    "-o".to_string(),
+                    "-".to_string(),
+                    "-i".to_string(),
+                    patch.display().to_string(),
+                    "a.txt".to_string(),
+                ],
+                &clean_env(),
+            )
+            .unwrap();
+            let (status, patched, messages) = run_split(&opt);
+            (
+                status,
+                String::from_utf8(patched).unwrap(),
+                String::from_utf8(messages).unwrap(),
+            )
+        };
+
+        let (status, patched, messages) = run();
+        assert_eq!(status, 0, "{messages}");
+        assert_eq!(patched, "one\nTWO\nthree\n");
+        assert_eq!(messages, "patching file - (read from a.txt)\n");
+        assert_eq!(fs::read(root.join("a.txt")).unwrap(), b"one\ntwo\nthree\n");
+
+        fs::write(root.join("a.txt"), "x\ny\nz\n").unwrap();
+        let (status, patched, messages) = run();
+        assert_eq!(status, 1, "{messages}");
+        assert_eq!(patched, "x\ny\nz\n");
+        assert_eq!(
+            messages,
+            "\
+patching file - (read from a.txt)
+Hunk #1 FAILED at 1.
+1 out of 1 hunk FAILED -- saving rejects to file -.rej
+"
+        );
+        let rej = fs::read(root.join("-.rej")).unwrap();
+        assert!(rej.starts_with(b"--- a.txt\n+++ a.txt\n@@ -1,3 +1,3 @@\n"));
+        assert_eq!(fs::read(root.join("a.txt")).unwrap(), b"x\ny\nz\n");
     }
 
     #[test]
