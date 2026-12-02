@@ -66,6 +66,7 @@ Coverage columns added 2026-11-26. New rows include C lines %, C branches %, Rus
 | 2026-12-01 13:49 | `e7e0590` | 45 pass | clean | 47/49 | 29/29 | 47/49 | 76.5% | 65.4% | 80.6% | 68.4% | PR #90 merged Dec 1: Starter case for the mode of a new -o output file (edits protected tests/) |
 | 2026-12-01 13:49 | `6514230` | 45 pass | clean | 47/49 | 31/31 | 47/49 | 76.5% | 65.4% | 80.6% | 68.4% | PR #91 merged Dec 1: Starter cases for -D NAME: change, add, and delete (edits protected tests/) |
 | 2026-12-02 14:21 | `ae0b8cf` | 46 pass | clean | 47/49 | 33/33 | 47/49 | 76.5% | 65.4% | 80.6% | 68.4% | PR #109 merged Dec 2: Write the patched file to standard output for -o - like GNU patch |
+| 2026-12-02 14:23 | `e3debd0` | 48 pass | clean | 47/49 | 33/33 | 47/49 | 76.5% | 65.4% | 80.6% | 68.3% | PR #110 merged Dec 2: Honor the -u, -c, -n and -e format flags: a patch of another format is garbage |
 
 ## Upstream C bugs fixed
 
