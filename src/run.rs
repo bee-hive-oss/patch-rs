@@ -1166,6 +1166,14 @@ impl Engine<'_> {
 
 /// A typed answer is a name only when it is longer than the newline GNU
 /// `ask` always stores, and that newline is the last byte.
+/// True when `path` exists and is not a regular file. Symlinks are special
+/// so the open follows them instead of renaming over the link.
+fn reject_target_is_special(path: &str) -> bool {
+    fs::symlink_metadata(path)
+        .map(|meta| !meta.file_type().is_file())
+        .unwrap_or(false)
+}
+
 fn answer_filename(answer: &str) -> Option<String> {
     let bytes = answer.as_bytes();
     if bytes.len() > 1 && bytes.last() == Some(&b'\n') {
@@ -1938,6 +1946,13 @@ impl Engine<'_> {
             OpenOptions::new()
                 .create(true)
                 .append(true)
+                .open(path)
+                .and_then(|mut file| file.write_all(data))
+        } else if reject_target_is_special(path) {
+            // A device or fifo cannot be replaced by rename. GNU opens it
+            // and writes the reject text in place (`patch -r /dev/null`).
+            OpenOptions::new()
+                .write(true)
                 .open(path)
                 .and_then(|mut file| file.write_all(data))
         } else {
@@ -3690,5 +3705,71 @@ Skipping patch.
         );
         assert_eq!(fs::read(root.join("real")).unwrap(), b"one\nTWO\nthree\n");
         assert!(output.contains("patching file real\n"), "{output}");
+    }
+
+    /// Ticket #105. `-r /dev/null` writes the reject to the device. A regular
+    /// `-r` path is still created by rename.
+    #[test]
+    fn reject_device_is_written_in_place() {
+        let _lock = cwd_lock().lock().unwrap_or_else(|err| err.into_inner());
+        let root = std::env::temp_dir().join(format!("patch-rs-rej-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let _tmp = TmpGuard(root.clone());
+        let original = std::env::current_dir().unwrap();
+        let _cwd = CwdGuard(original);
+        std::env::set_current_dir(&root).unwrap();
+
+        let diff = "\
+--- a.txt
++++ a.txt
+@@ -1,3 +1,3 @@
+ one
+-two
++TWO
+ three
+";
+        fs::write(root.join("u.diff"), diff).unwrap();
+        fs::write(root.join("a.txt"), "x\ny\nz\n").unwrap();
+        let (status, output) = apply_in_dir(&root.join("u.diff"), &["-r", "/dev/null"]);
+        assert_eq!(status, 1, "{output}");
+        assert_eq!(
+            output,
+            "\
+patching file a.txt
+Hunk #1 FAILED at 1.
+1 out of 1 hunk FAILED -- saving rejects to file /dev/null
+"
+        );
+        assert_eq!(fs::read(root.join("a.txt")).unwrap(), b"x\ny\nz\n");
+        let kind = fs::symlink_metadata("/dev/null").unwrap().file_type();
+        assert!(
+            std::os::unix::fs::FileTypeExt::is_char_device(&kind),
+            "/dev/null was replaced"
+        );
+
+        fs::write(root.join("a.txt"), "x\ny\nz\n").unwrap();
+        let (status, output) = apply_in_dir(&root.join("u.diff"), &["-r", "out.rej"]);
+        assert_eq!(status, 1, "{output}");
+        assert_eq!(
+            output,
+            "\
+patching file a.txt
+Hunk #1 FAILED at 1.
+1 out of 1 hunk FAILED -- saving rejects to file out.rej
+"
+        );
+        assert_eq!(
+            fs::read(root.join("out.rej")).unwrap(),
+            b"\
+--- a.txt
++++ a.txt
+@@ -1,3 +1,3 @@
+ one
+-two
++TWO
+ three
+"
+        );
     }
 }
