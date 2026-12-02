@@ -926,10 +926,23 @@ fn parse_unified_hunk(lines: &[SrcLine], start: usize) -> Result<(Hunk, usize), 
     let mut got_new = 0i64;
     let mut context_run = 0i64;
     let mut prefix_context = -1i64;
+    let mut chopped_blank = false;
     while got_old < ptrn_lines || got_new < repl_lines {
         if index >= lines.len() {
-            if ptrn_lines + repl_lines - got_old - got_new < 3 {
-                break;
+            // GNU fills a chopped blank (" \n") while fewer than 4 replacement
+            // lines remain (`p_max - filldst < 3`). A blank that does not fit,
+            // or a hunk that is only those blanks, is `malformed` with that
+            // buffer. A larger gap is a plain unexpected EOF.
+            if repl_lines - got_new < 4 {
+                if got_old >= ptrn_lines || got_new >= repl_lines {
+                    return Err(malformed_blank(lines));
+                }
+                body.push((b' ', b"\n".to_vec(), true));
+                got_old += 1;
+                got_new += 1;
+                context_run += 1;
+                chopped_blank = true;
+                continue;
             }
             return Err("unexpected end of file in patch".to_string());
         }
@@ -1001,6 +1014,8 @@ fn parse_unified_hunk(lines: &[SrcLine], start: usize) -> Result<(Hunk, usize), 
         // records a prefix of 0 when the only lines are insertions.
         if ptrn_lines == 0 {
             prefix_context = 0;
+        } else if chopped_blank {
+            return Err(malformed_blank(lines));
         } else {
             return Err(malformed(lines, start));
         }
@@ -1074,6 +1089,12 @@ fn malformed(lines: &[SrcLine], index: usize) -> String {
     // GNU's patch buffer still holds the trailing newline, and `fatal`
     // appends another, so the message is followed by a blank line.
     format!("malformed patch at line {num}: {text}\n")
+}
+
+/// EOF while GNU is inventing chopped context. `patchbuf` is `" \n"`.
+fn malformed_blank(lines: &[SrcLine]) -> String {
+    let num = lines.last().map(|line| line.num).unwrap_or(0);
+    format!("malformed patch at line {num}:  \n")
 }
 
 fn scan_linenum(bytes: &[u8], mut index: usize) -> Option<(i64, usize)> {
@@ -1189,7 +1210,8 @@ fn parse_normal_hunk(lines: &[SrcLine], start: usize) -> Result<(Hunk, usize), S
     let mut new_lines = Vec::new();
     for n in 0..repl_lines {
         if index >= lines.len() {
-            return Err("unexpected end of file in patch".to_string());
+            let num = lines.last().map(|line| line.num).unwrap_or(0);
+            return Err(format!("unexpected end of file in patch at line {num}"));
         }
         let raw = &lines[index].raw;
         if raw.len() < 2 || raw[0] != b'>' || !raw[1].is_ascii_whitespace() {
@@ -1365,7 +1387,9 @@ fn parse_context_hunk(
         index += 1;
     }
     if index >= lines.len() {
-        return Err(format!("no '---' found in patch at line {hunk_beg}"));
+        // `p_max` is still the hunk buffer here, so a short file is
+        // "unexpected end of file", not "no '---' found".
+        return Err("unexpected end of file in patch".to_string());
     }
 
     let at = slots.len();
@@ -1424,10 +1448,26 @@ fn parse_context_hunk(
         if index >= lines.len() {
             if repl_could_be_missing {
                 repl_missing = true;
-            } else {
-                return Err("unexpected end of file in patch".to_string());
+                break;
             }
-            break;
+            // `p_max - p_end < 4`: invent the missing replacement lines as
+            // chopped context (`"  \n"`). A larger gap is a plain EOF.
+            // The copiable-count check below then reports `context mangled`
+            // when those blanks do not balance the pattern.
+            let gap = repl_lines - got;
+            if gap < 4 {
+                for _ in 0..gap {
+                    slots.push(Some(HunkLine {
+                        ch: b' ',
+                        text: b"\n".to_vec(),
+                    }));
+                    repl_copiable += 1;
+                    context += 1;
+                    some_context = true;
+                }
+                break;
+            }
+            return Err("unexpected end of file in patch".to_string());
         }
         let body = stripped(&lines[index], indent);
         if body.starts_with(b"********") || body.starts_with(b"*** ") {
@@ -2351,5 +2391,75 @@ mod tests {
         // second-to-last byte is, even when the last byte is not space.
         assert!(!revision_present(b"zzz", b"zzz"));
         assert!(revision_present(b" zzzY", b"zzz"));
+    }
+
+    fn parse_error_of(input: &[u8]) -> String {
+        let parsed = parse_patch(input).expect("parse");
+        assert!(!parsed.files.is_empty(), "expected a recognized diff");
+        parsed.files[0]
+            .parse_error
+            .clone()
+            .expect("expected a parse error")
+    }
+
+    /// GNU 2.8.1: a unified hunk that ends on `-two` is `malformed` with the
+    /// chopped-blank buffer `" \n"`, numbered at the last real line.
+    #[test]
+    fn truncated_unified_body_is_malformed_blank() {
+        let input = b"--- a.txt\n+++ a.txt\n@@ -1,3 +1,3 @@\n one\n-two\n";
+        assert_eq!(parse_error_of(input), "malformed patch at line 5:  \n");
+    }
+
+    /// GNU 2.8.1: `@@ -1,3 +1,3 @@` with no body is the same malformed blank.
+    #[test]
+    fn truncated_unified_header_is_malformed_blank() {
+        let input = b"--- a.txt\n+++ a.txt\n@@ -1,3 +1,3 @@\n";
+        assert_eq!(parse_error_of(input), "malformed patch at line 3:  \n");
+    }
+
+    /// GNU 2.8.1: a normal change that never reaches `> ` names that line.
+    #[test]
+    fn truncated_normal_hunk_names_the_line() {
+        let input = b"2c2\n< two\n---\n";
+        assert_eq!(
+            parse_error_of(input),
+            "unexpected end of file in patch at line 3"
+        );
+    }
+
+    /// GNU 2.8.1: EOF before the context `---` is a bare unexpected EOF.
+    /// `p_max` is still the hunk buffer, so this is not `no '---' found`.
+    #[test]
+    fn truncated_context_before_separator_is_unexpected_eof() {
+        let input = b"*** a.txt\n--- a.txt\n***************\n*** 1,3 ****\n one\n! two\n";
+        assert_eq!(parse_error_of(input), "unexpected end of file in patch");
+    }
+
+    /// GNU 2.8.1: a short replacement after a complete pattern is
+    /// `context mangled`, at the `*** 1,3 ****` line.
+    #[test]
+    fn truncated_context_replacement_is_mangled() {
+        let input = concat!(
+            "*** a.txt\n",
+            "--- a.txt\n",
+            "***************\n",
+            "*** 1,3 ****\n",
+            " one\n",
+            "! two\n",
+            " three\n",
+            "--- 1,3 ----\n",
+            " one\n",
+        );
+        assert_eq!(
+            parse_error_of(input.as_bytes()),
+            "context mangled in hunk at line 4"
+        );
+        // The same hunk without the third pattern line is a different
+        // 2.8.1 failure: the `---` arrives before the pattern count is met.
+        let early = b"*** a.txt\n--- a.txt\n***************\n*** 1,3 ****\n one\n! two\n--- 1,3 ----\n one\n";
+        assert_eq!(
+            parse_error_of(early),
+            "Premature '---' at line 7; check line numbers at line 4"
+        );
     }
 }
