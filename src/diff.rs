@@ -146,6 +146,10 @@ pub struct FilePatch {
     pub parse_error: Option<String>,
     /// Drop a trailing CR from hunk lines. Cleared by `--binary`.
     pub strip_trailing_cr: bool,
+    /// First word after `Prereq:`, the way GNU stores `revision`.
+    pub prereq: Option<String>,
+    /// How many `Prereq:` lines had more than one word.
+    pub prereq_multi: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -299,6 +303,8 @@ fn parse_one(
     let mut saw_header = false;
     // First ed command. GNU still returns an ed script at EOF under `-u`/`-c`/`-n`.
     let mut ed_at: Option<usize> = None;
+    let mut prereq: Option<String> = None;
+    let mut prereq_multi = 0u32;
     // GNU records this from Index, ---, +++, the first ed/normal command,
     // and the context range line. The last of those wins. `--binary` clears it.
     let mut strip_cr = false;
@@ -392,7 +398,13 @@ fn parse_one(
             index += 1;
             continue;
         }
-        if trimmed.starts_with("Prereq:") {
+        if let Some(rest) = trimmed.strip_prefix("Prereq:") {
+            let (word, multi) = take_prereq(rest);
+            if multi {
+                prereq_multi += 1;
+            }
+            // An empty `Prereq:` clears a word seen earlier, as GNU does.
+            prereq = word;
             index += 1;
             continue;
         }
@@ -651,6 +663,8 @@ fn parse_one(
         strip_cr,
     );
     file.parse_error = parse_error;
+    file.prereq = prereq;
+    file.prereq_multi = prereq_multi;
     Ok((Some(file), index))
 }
 
@@ -699,7 +713,62 @@ fn finish(
         report_line,
         parse_error: None,
         strip_trailing_cr,
+        prereq: None,
+        prereq_multi: 0,
     }
+}
+
+/// First word after `Prereq:`. A later word sets the multi-word flag.
+/// Whitespace matches C `isspace` (space, tab, CR, LF, VT, FF).
+fn take_prereq(rest: &str) -> (Option<String>, bool) {
+    let bytes = rest.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && is_c_space(bytes[i]) {
+        i += 1;
+    }
+    if i == bytes.len() {
+        return (None, false);
+    }
+    let start = i;
+    while i < bytes.len() && !is_c_space(bytes[i]) {
+        i += 1;
+    }
+    let word = String::from_utf8_lossy(&bytes[start..i]).into_owned();
+    while i < bytes.len() && is_c_space(bytes[i]) {
+        i += 1;
+    }
+    (Some(word), i < bytes.len())
+}
+
+fn is_c_space(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
+}
+
+/// GNU `scan_input`: `rev` must be a whitespace-bounded word.
+///
+/// The search window stops where a match would end at EOF, so a word that
+/// fills the file is missed. A match that ends on the second-to-last byte
+/// does not require a following space (`s + 1 == limrev`).
+pub(crate) fn revision_present(data: &[u8], rev: &[u8]) -> bool {
+    if rev.is_empty() || rev.len() > data.len() {
+        return false;
+    }
+    let limrev = data.len() - rev.len();
+    let mut s = 0usize;
+    while s < limrev {
+        let Some(rel) = data[s..limrev].iter().position(|&byte| byte == rev[0]) else {
+            break;
+        };
+        s += rel;
+        let end = s + rev.len();
+        let left_ok = s == 0 || is_c_space(data[s - 1]);
+        let right_ok = s + 1 == limrev || is_c_space(data[end]);
+        if data[s..end] == *rev && left_ok && right_ok {
+            return true;
+        }
+        s += 1;
+    }
+    false
 }
 
 fn line_has_cr(line: &SrcLine) -> bool {
@@ -2254,5 +2323,33 @@ mod tests {
         assert_eq!(parse_patch(context).unwrap().files[0].kind, DiffKind::Context);
         assert_eq!(parse_patch(normal).unwrap().files[0].kind, DiffKind::Normal);
         assert_eq!(parse_patch(ed).unwrap().files[0].kind, DiffKind::Ed);
+    }
+
+    #[test]
+    fn prereq_keeps_one_word_and_matches_like_gnu() {
+        let multi = parse_patch(b"Prereq: zzz extra\n--- a.txt\n+++ a.txt\n@@ -1 +1 @@\n-a\n+b\n")
+            .unwrap();
+        assert_eq!(multi.files[0].prereq.as_deref(), Some("zzz"));
+        assert_eq!(multi.files[0].prereq_multi, 1);
+
+        let one = parse_patch(b"Prereq: one\n--- a.txt\n+++ a.txt\n@@ -1 +1 @@\n-a\n+b\n").unwrap();
+        assert_eq!(one.files[0].prereq.as_deref(), Some("one"));
+        assert_eq!(one.files[0].prereq_multi, 0);
+
+        let cleared =
+            parse_patch(b"Prereq: one\nPrereq:\n--- a.txt\n+++ a.txt\n@@ -1 +1 @@\n-a\n+b\n")
+                .unwrap();
+        assert!(cleared.files[0].prereq.is_none());
+
+        let body = b"one\ntwo\nthree\n";
+        assert!(revision_present(body, b"one"));
+        assert!(revision_present(body, b"two"));
+        assert!(!revision_present(body, b"zzz"));
+        assert!(!revision_present(body, b"on"));
+        assert!(!revision_present(b"azzzb", b"zzz"));
+        // A word that fills the buffer is not a match. One that ends on the
+        // second-to-last byte is, even when the last byte is not space.
+        assert!(!revision_present(b"zzz", b"zzz"));
+        assert!(revision_present(b" zzzY", b"zzz"));
     }
 }

@@ -346,6 +346,11 @@ impl<'a> Engine<'a> {
         if file.strip_trailing_cr && self.opt.verbosity != Verbosity::Silent {
             self.say("(Stripping trailing CRs from patch; use --binary to disable.)\n");
         }
+        // GNU checks `Prereq:` in `scan_input`, after the read-only test and
+        // before "patching file". Ed scripts never reach `scan_input`.
+        if !pick.skip && file.kind != DiffKind::Ed {
+            self.check_prereq(file, &info)?;
+        }
         if file.kind != DiffKind::Ed && !pick.skip && self.opt.verbosity != Verbosity::Silent {
             self.say_patching(file, &names, &pick, &outname, patch_type);
         }
@@ -1047,6 +1052,45 @@ impl Engine<'_> {
             return (false, true);
         }
         (false, false)
+    }
+
+    fn check_prereq(&mut self, file: &FilePatch, info: &InputInfo) -> Result<(), String> {
+        // GNU prints this from `intuit_diff_type` with `p_sline`, which is
+        // still 0 when the `Prereq:` line is read.
+        for _ in 0..file.prereq_multi {
+            self.say("Prereq: with multiple words at line 0 of patch\n");
+        }
+        let Some(rev) = &file.prereq else {
+            return Ok(());
+        };
+        let quoted = self.opt.quote(rev);
+        if diff::revision_present(&info.data, rev.as_bytes()) {
+            if self.opt.verbosity == Verbosity::Verbose {
+                self.say(&format!(
+                    "Good.  This file appears to be the {quoted} version.\n"
+                ));
+            }
+            return Ok(());
+        }
+        if self.opt.force {
+            if self.opt.verbosity != Verbosity::Silent {
+                self.say(&format!(
+                    "Warning: this file doesn't appear to be the {quoted} version -- patching anyway.\n"
+                ));
+            }
+            return Ok(());
+        }
+        if self.opt.batch {
+            return Err(format!(
+                "This file doesn't appear to be the {quoted} version -- aborting."
+            ));
+        }
+        let prompt =
+            format!("This file doesn't appear to be the {quoted} version -- patch anyway? [n] ");
+        if !self.ask(&prompt).starts_with('y') {
+            return Err("aborted".to_string());
+        }
+        Ok(())
     }
 
     fn ask(&mut self, prompt: &str) -> String {
@@ -3365,5 +3409,83 @@ q
                 assert_eq!(output, "", "{flag} {name}: {output}");
             }
         }
+    }
+
+    /// Ticket #103. `Prereq:` is checked before "patching file".
+    #[test]
+    fn prereq_matches_gnu_281() {
+        let _lock = cwd_lock().lock().unwrap_or_else(|err| err.into_inner());
+        let root = std::env::temp_dir().join(format!("patch-rs-prereq-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let _tmp = TmpGuard(root.clone());
+        let original = std::env::current_dir().unwrap();
+        let _cwd = CwdGuard(original);
+        std::env::set_current_dir(&root).unwrap();
+
+        let diff = "\
+--- a.txt
++++ a.txt
+@@ -1,3 +1,3 @@
+ one
+-two
++TWO
+ three
+";
+        let write_patch = |name: &str, head: &str| {
+            fs::write(root.join(name), format!("{head}{diff}")).unwrap();
+        };
+        write_patch("zzz.diff", "Prereq: zzz\n");
+        write_patch("one.diff", "Prereq: one\n");
+        write_patch("plain.diff", "");
+        write_patch("multi.diff", "Prereq: zzz extra\n");
+
+        fs::write(root.join("a.txt"), "one\ntwo\nthree\n").unwrap();
+        let (status, output) = apply_in_dir(&root.join("zzz.diff"), &[]);
+        assert_eq!(status, 2, "{output}");
+        assert_eq!(
+            output,
+            "This file doesn't appear to be the zzz version -- patch anyway? [n] \n"
+        );
+        assert_eq!(fs::read(root.join("a.txt")).unwrap(), b"one\ntwo\nthree\n");
+
+        fs::write(root.join("a.txt"), "one\ntwo\nthree\n").unwrap();
+        let (status, output) = apply_in_dir(&root.join("zzz.diff"), &["-f"]);
+        assert_eq!(status, 0, "{output}");
+        assert_eq!(
+            output,
+            "\
+Warning: this file doesn't appear to be the zzz version -- patching anyway.
+patching file a.txt
+"
+        );
+        assert_eq!(fs::read(root.join("a.txt")).unwrap(), b"one\nTWO\nthree\n");
+
+        fs::write(root.join("a.txt"), "one\ntwo\nthree\n").unwrap();
+        let (status, output) = apply_in_dir(&root.join("zzz.diff"), &["-t"]);
+        assert_eq!(status, 2, "{output}");
+        assert_eq!(output, "");
+        assert_eq!(fs::read(root.join("a.txt")).unwrap(), b"one\ntwo\nthree\n");
+
+        fs::write(root.join("a.txt"), "one\ntwo\nthree\n").unwrap();
+        let (status, output) = apply_in_dir(&root.join("one.diff"), &[]);
+        assert_eq!(status, 0, "{output}");
+        assert_eq!(output, "patching file a.txt\n");
+        assert_eq!(fs::read(root.join("a.txt")).unwrap(), b"one\nTWO\nthree\n");
+
+        fs::write(root.join("a.txt"), "one\ntwo\nthree\n").unwrap();
+        let (status, output) = apply_in_dir(&root.join("plain.diff"), &[]);
+        assert_eq!(status, 0, "{output}");
+        assert_eq!(output, "patching file a.txt\n");
+        assert_eq!(fs::read(root.join("a.txt")).unwrap(), b"one\nTWO\nthree\n");
+
+        fs::write(root.join("a.txt"), "one\ntwo\nthree\n").unwrap();
+        let (status, output) = apply_in_dir(&root.join("multi.diff"), &["-t"]);
+        assert_eq!(status, 2, "{output}");
+        assert_eq!(
+            output,
+            "Prereq: with multiple words at line 0 of patch\n"
+        );
+        assert_eq!(fs::read(root.join("a.txt")).unwrap(), b"one\ntwo\nthree\n");
     }
 }
