@@ -13,7 +13,7 @@ use crate::cli::{
 };
 use crate::diff::{self, DiffKind, FilePatch, Hunk, strip_name};
 use crate::merge;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, IsTerminal, Read, Write};
 use std::os::unix::ffi::OsStrExt;
@@ -49,6 +49,9 @@ struct Engine<'a> {
     capture: Option<Vec<u8>>,
     /// Patched bytes for `-o -`. Tests capture them here instead of stdout.
     patched_capture: Option<Vec<u8>>,
+    /// Scripted replies for [`Engine::ask`]. Empty means a real terminal, or
+    /// the no-terminal default of a single newline.
+    answers: VecDeque<String>,
     /// Bytes a dry run would have left, keyed by output name. A later patch
     /// in the same run reads these instead of the file still on disk.
     dry_inputs: HashMap<String, InputInfo>,
@@ -144,6 +147,24 @@ fn run_captured(opt: &Options) -> (i32, String) {
     (status, output)
 }
 
+/// Like [`run_captured`], but `ask` consumes `answers` instead of the terminal.
+#[cfg(test)]
+fn run_answered(opt: &Options, answers: &[&str]) -> (i32, String) {
+    let mut engine = Engine::new(opt);
+    engine.capture = Some(Vec::new());
+    engine.answers = answers.iter().map(|answer| (*answer).to_string()).collect();
+    let status = match engine.execute() {
+        Ok(code) => code,
+        Err(message) => {
+            engine.fatal_print(&message);
+            cli::EXIT_TROUBLE
+        }
+    };
+    let output = String::from_utf8(engine.capture.unwrap_or_default())
+        .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned());
+    (status, output)
+}
+
 /// Messages and `-o -` file bytes, each in its own buffer.
 #[cfg(test)]
 fn run_split(opt: &Options) -> (i32, Vec<u8>, Vec<u8>) {
@@ -190,6 +211,7 @@ impl<'a> Engine<'a> {
             was_git: false,
             capture: None,
             patched_capture: None,
+            answers: VecDeque::new(),
             dry_inputs: HashMap::new(),
         }
     }
@@ -293,8 +315,11 @@ impl<'a> Engine<'a> {
             self.say_kind(file.kind);
         }
         if pick.name.is_none() {
-            self.missing_name(file);
-            pick.skip = true;
+            if let Some(name) = self.missing_name(file) {
+                pick.name = Some(name);
+            } else {
+                pick.skip = true;
+            }
         } else if self.opt.verbosity == Verbosity::Verbose {
             self.print_leading(&file.leading);
         }
@@ -390,7 +415,8 @@ impl<'a> Engine<'a> {
         ));
     }
 
-    fn missing_name(&mut self, file: &FilePatch) {
+    /// `None` skips the file. `Some` is a name the user typed that exists.
+    fn missing_name(&mut self, file: &FilePatch) -> Option<String> {
         if self.opt.verbosity != Verbosity::Silent {
             self.say(&format!(
                 "can't find file to patch at input line {}\n",
@@ -407,8 +433,26 @@ impl<'a> Engine<'a> {
         self.print_leading(&file.leading);
         if self.opt.force || self.opt.batch {
             self.say("No file to patch.  Skipping patch.\n");
-        } else if self.opt.verbosity != Verbosity::Silent {
-            self.say("Skipping patch.\n");
+            return None;
+        }
+        if self.opt.verbosity == Verbosity::Silent {
+            return None;
+        }
+        loop {
+            let answer = self.ask("File to patch: ");
+            if let Some(name) = answer_filename(&answer) {
+                match fs::metadata(&name) {
+                    Ok(_) => return Some(name),
+                    Err(err) => {
+                        self.write_stderr(&format!("{}: {}\n", name, cli::io_error_text(&err)));
+                    }
+                }
+            }
+            // GNU treats any answer whose first byte is not `n` as a skip.
+            if !self.ask("Skip this patch? [y] ").starts_with('n') {
+                self.say("Skipping patch.\n");
+                return None;
+            }
         }
     }
 
@@ -1095,6 +1139,10 @@ impl Engine<'_> {
 
     fn ask(&mut self, prompt: &str) -> String {
         self.say(prompt);
+        if let Some(answer) = self.answers.pop_front() {
+            self.say(&answer);
+            return answer;
+        }
         if (self.opt.posix || io::stdout().is_terminal())
             && let Ok(mut tty) = File::open("/dev/tty")
         {
@@ -1107,6 +1155,23 @@ impl Engine<'_> {
         }
         self.say("\n");
         "\n".to_string()
+    }
+
+    fn write_stderr(&self, text: &str) {
+        let mut err = io::stderr().lock();
+        let _ = err.write_all(text.as_bytes());
+        let _ = err.flush();
+    }
+}
+
+/// A typed answer is a name only when it is longer than the newline GNU
+/// `ask` always stores, and that newline is the last byte.
+fn answer_filename(answer: &str) -> Option<String> {
+    let bytes = answer.as_bytes();
+    if bytes.len() > 1 && bytes.last() == Some(&b'\n') {
+        Some(answer[..answer.len() - 1].to_string())
+    } else {
+        None
     }
 }
 
@@ -2718,7 +2783,7 @@ fn gnu_temp_label(path: &Path, seq: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{run_captured, run_split};
+    use super::{run_answered, run_captured, run_split};
     use crate::cli::{self, ProcessEnv};
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -2742,6 +2807,15 @@ mod tests {
         argv.push(patch.display().to_string());
         let opt = cli::parse_with(&argv, &clean_env()).unwrap_or_else(|_| panic!("parse failed"));
         run_captured(&opt)
+    }
+
+    fn apply_answered(patch: &Path, args: &[&str], answers: &[&str]) -> (i32, String) {
+        let mut argv = vec!["patch".to_string()];
+        argv.extend(args.iter().copied().map(str::to_string));
+        argv.push("-i".to_string());
+        argv.push(patch.display().to_string());
+        let opt = cli::parse_with(&argv, &clean_env()).unwrap_or_else(|_| panic!("parse failed"));
+        run_answered(&opt, answers)
     }
 
     struct CwdGuard(PathBuf);
@@ -3487,5 +3561,134 @@ patching file a.txt
             "Prereq: with multiple words at line 0 of patch\n"
         );
         assert_eq!(fs::read(root.join("a.txt")).unwrap(), b"one\ntwo\nthree\n");
+    }
+
+    /// Ticket #104. No terminal defaults to skipping after the two prompts.
+    /// Scripted answers reuse `ask`.
+    #[test]
+    fn missing_file_asks_like_gnu_281() {
+        let _lock = cwd_lock().lock().unwrap_or_else(|err| err.into_inner());
+        let root = std::env::temp_dir().join(format!("patch-rs-ask-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let _tmp = TmpGuard(root.clone());
+        let original = std::env::current_dir().unwrap();
+        let _cwd = CwdGuard(original);
+        std::env::set_current_dir(&root).unwrap();
+
+        let unified = "\
+--- a.txt
++++ a.txt
+@@ -1,3 +1,3 @@
+ one
+-two
++TWO
+ three
+";
+        fs::write(root.join("u.diff"), unified).unwrap();
+        let (status, output) = apply_in_dir(&root.join("u.diff"), &[]);
+        assert_eq!(status, 1, "{output}");
+        assert_eq!(
+            output,
+            "\
+can't find file to patch at input line 3
+Perhaps you should have used the -p or --strip option?
+The text leading up to this was:
+--------------------------
+|--- a.txt
+|+++ a.txt
+--------------------------
+File to patch: 
+Skip this patch? [y] 
+Skipping patch.
+1 out of 1 hunk ignored
+"
+        );
+        assert!(!root.join("a.txt").exists());
+
+        let (status, output) = apply_in_dir(&root.join("u.diff"), &["-f"]);
+        assert_eq!(status, 1, "{output}");
+        assert!(
+            output.contains("No file to patch.  Skipping patch.\n"),
+            "{output}"
+        );
+        assert!(!output.contains("File to patch:"), "{output}");
+
+        let (status, output) = apply_in_dir(&root.join("u.diff"), &["-t"]);
+        assert_eq!(status, 1, "{output}");
+        assert!(
+            output.contains("No file to patch.  Skipping patch.\n"),
+            "{output}"
+        );
+        assert!(!output.contains("File to patch:"), "{output}");
+
+        fs::write(root.join("n.diff"), "2c2\n< two\n---\n> TWO\n").unwrap();
+        let (status, output) = apply_in_dir(&root.join("n.diff"), &["-n"]);
+        assert_eq!(status, 1, "{output}");
+        assert_eq!(
+            output,
+            "\
+can't find file to patch at input line 1
+File to patch: 
+Skip this patch? [y] 
+Skipping patch.
+1 out of 1 hunk ignored
+"
+        );
+
+        fs::write(root.join("a.txt"), "one\n").unwrap();
+        let two = "\
+--- a.txt
++++ a.txt
+@@ -1 +1 @@
+-one
++ONE
+--- b.txt
++++ b.txt
+@@ -1 +1 @@
+-two
++TWO
+";
+        fs::write(root.join("two.diff"), two).unwrap();
+        let (status, output) = apply_in_dir(&root.join("two.diff"), &[]);
+        assert_eq!(status, 1, "{output}");
+        assert_eq!(
+            output,
+            "\
+patching file a.txt
+can't find file to patch at input line 8
+Perhaps you should have used the -p or --strip option?
+The text leading up to this was:
+--------------------------
+|--- b.txt
+|+++ b.txt
+--------------------------
+File to patch: 
+Skip this patch? [y] 
+Skipping patch.
+1 out of 1 hunk ignored
+"
+        );
+        assert_eq!(fs::read(root.join("a.txt")).unwrap(), b"ONE\n");
+
+        fs::remove_file(root.join("a.txt")).unwrap();
+        fs::write(root.join("real"), "one\ntwo\nthree\n").unwrap();
+        let (status, output) =
+            apply_answered(&root.join("u.diff"), &[], &["missing\n", "\n"]);
+        assert_eq!(status, 1, "{output}");
+        assert!(output.contains("File to patch: missing\n"), "{output}");
+        assert!(output.contains("Skip this patch? [y] \nSkipping patch.\n"), "{output}");
+        assert!(!root.join("missing").exists());
+
+        fs::write(root.join("real"), "one\ntwo\nthree\n").unwrap();
+        let (status, output) =
+            apply_answered(&root.join("u.diff"), &[], &["\n", "n\n", "real\n"]);
+        assert_eq!(status, 0, "{output}");
+        assert!(
+            output.contains("Skip this patch? [y] n\nFile to patch: real\n"),
+            "{output}"
+        );
+        assert_eq!(fs::read(root.join("real")).unwrap(), b"one\nTWO\nthree\n");
+        assert!(output.contains("patching file real\n"), "{output}");
     }
 }
