@@ -70,6 +70,7 @@ Coverage columns added 2026-11-26. New rows include C lines %, C branches %, Rus
 | 2026-12-02 14:30 | `c7dcbf9` | 50 pass | clean | 47/49 | 33/33 | 47/49 | 76.5% | 65.4% | 79.7% | 67.2% | PR #111 merged Dec 2: Check the Prereq: line of a patch before patching, like GNU patch |
 | 2026-12-02 14:43 | `8fdb304` | 52 pass | clean | 47/49 | 33/33 | 47/49 | 76.5% | 65.4% | 79.4% | 66.9% | PR #113 merged Dec 2: Write rejects to -r FILE even when FILE is a device such as /dev/null |
 | 2026-12-02 14:50 | `475d435` | 57 pass | clean | 47/49 | 33/33 | 47/49 | 76.5% | 65.4% | 79.0% | 66.7% | PR #114 merged Dec 2: Report a patch that ends in the middle of a hunk with GNU's fatal messages |
+| 2026-12-04 19:20 | `6be3cfe` | 57 pass | clean | 47/49 | 33/33 | 47/49 | 76.5% | 65.4% | 79.0% | 66.7% | PR #115 merged Dec 4: Add a [site] section to repo-index.toml |
 
 ## Upstream C bugs fixed
 
