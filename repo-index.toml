@@ -6,3 +6,9 @@ auto = true
 
 [tests]
 command = "./check.sh"
+
+[site]
+description = "A faithful Rust port of GNU patch."
+upstream = "GNU patch 2.8.1"
+status = "complete"
+note = "GNU patch 2.8.1 itself scores 47 of 49 on this suite, because upstream marks 2 tests as expected failures."
