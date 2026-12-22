@@ -788,6 +788,39 @@ mod tests {
     use crate::diff::parse_patch;
 
     #[test]
+    fn context_line_with_no_newline_marker_matches_exactly() {
+        let diff = b"--- a.txt\n+++ a.txt\n@@ -1,3 +1,3 @@\n one\n-two\n+TWO\n three\n\\ No newline at end of file\n";
+        let parsed = parse_patch(diff).unwrap();
+        let hunk = &parsed.files[0].hunks[0];
+        // The file ends without a newline, like the marked context line.
+        let lines = split_file(b"one\ntwo\nthree");
+        let mut offset = 0i64;
+        assert_eq!(locate_hunk(hunk, &lines, 0, &mut offset, 0, false), Some(1));
+        let mut output = Vec::new();
+        let mut frozen = 0i64;
+        apply_hunk(hunk, &lines, 1, &mut output, &mut frozen, None).unwrap();
+        while frozen < lines.len() as i64 {
+            frozen += 1;
+            output.extend_from_slice(&lines[(frozen - 1) as usize]);
+        }
+        assert_eq!(output, b"one\nTWO\nthree");
+    }
+
+    #[test]
+    fn context_line_with_no_newline_marker_needs_fuzz_when_file_ends_with_newline() {
+        let diff = b"--- a.txt\n+++ a.txt\n@@ -1,3 +1,3 @@\n one\n-two\n+TWO\n three\n\\ No newline at end of file\n";
+        let parsed = parse_patch(diff).unwrap();
+        let hunk = &parsed.files[0].hunks[0];
+        // GNU patch 2.8.1 treats the marked context line as a mismatch here
+        // and applies the hunk with fuzz 1.
+        let lines = split_file(b"one\ntwo\nthree\n");
+        let mut offset = 0i64;
+        assert_eq!(locate_hunk(hunk, &lines, 0, &mut offset, 0, false), None);
+        let mut offset = 0i64;
+        assert_eq!(locate_hunk(hunk, &lines, 1, &mut offset, 0, false), Some(1));
+    }
+
+    #[test]
     fn exact_replace() {
         let parsed = parse_patch(b"--- foo\n+++ foo\n@@ -1 +1 @@\n-old\n+new\n").unwrap();
         let hunk = &parsed.files[0].hunks[0];

@@ -1009,6 +1009,23 @@ fn parse_unified_hunk(lines: &[SrcLine], start: usize) -> Result<(Hunk, usize), 
             context_run = 0;
         }
     }
+    // A "\ No newline" marker that follows the line filling the hunk counts
+    // is never reached by the loop above. GNU patch peeks at it with
+    // incomplete_line while it stores the last line of the old or new side,
+    // and drops that line's newline when the line has text besides the
+    // newline (1 < chars_read). An empty last line does not peek, so the
+    // marker stays for whatever follows the hunk, as before.
+    if index < lines.len() && lines[index].raw.first() == Some(&b'\\') {
+        let last_has_text = body
+            .last()
+            .is_some_and(|last| last.1.last() == Some(&b'\n') && last.1.len() > 1);
+        if last_has_text {
+            if let Some(last) = body.last_mut() {
+                last.1.pop();
+            }
+            index += 1;
+        }
+    }
     if prefix_context < 0 {
         // A hunk of pure context is malformed. An empty pattern (creation)
         // records a prefix of 0 when the only lines are insertions.
