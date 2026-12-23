@@ -914,10 +914,14 @@ fn parse_unified_hunk(lines: &[SrcLine], start: usize) -> Result<(Hunk, usize), 
         Vec::new()
     };
     if ptrn_lines == 0 {
-        old_first += 1;
+        old_first = old_first
+            .checked_add(1)
+            .ok_or_else(|| malformed(lines, start))?;
     }
     if repl_lines == 0 {
-        new_first += 1;
+        new_first = new_first
+            .checked_add(1)
+            .ok_or_else(|| malformed(lines, start))?;
     }
 
     let mut body: Vec<(u8, Vec<u8>, bool)> = Vec::new();
@@ -1128,6 +1132,13 @@ fn scan_linenum(bytes: &[u8], mut index: usize) -> Option<(i64, usize)> {
     Some((value, index))
 }
 
+/// `last - first + 1` without wrapping. A delete such as `1,3d0` is
+/// `0 - 1 + 1`, which fits. `0,i64::MAX` does not.
+fn span_len(last: i64, first: i64) -> Option<i64> {
+    let wide = i128::from(last) - i128::from(first) + 1;
+    i64::try_from(wide).ok()
+}
+
 fn note_range_nonexistent(
     header: &[u8],
     old_stamp: i64,
@@ -1166,7 +1177,7 @@ fn parse_normal_hunk(lines: &[SrcLine], start: usize) -> Result<(Hunk, usize), S
     let ptrn_lines = if s < bytes.len() && bytes[s] == b',' {
         let (last, next) = scan_linenum(bytes, s + 1).ok_or_else(|| malformed(lines, start))?;
         s = next;
-        last - old_first + 1
+        span_len(last, old_first).ok_or_else(|| malformed(lines, start))?
     } else if s < bytes.len() && bytes[s] == b'a' {
         0
     } else {
@@ -1174,7 +1185,9 @@ fn parse_normal_hunk(lines: &[SrcLine], start: usize) -> Result<(Hunk, usize), S
     };
     let kind = *bytes.get(s).ok_or_else(|| malformed(lines, start))?;
     if kind == b'a' {
-        old_first += 1;
+        old_first = old_first
+            .checked_add(1)
+            .ok_or_else(|| malformed(lines, start))?;
     }
     s += 1;
     let (mut new_first, next) = scan_linenum(bytes, s).ok_or_else(|| malformed(lines, start))?;
@@ -1186,9 +1199,11 @@ fn parse_normal_hunk(lines: &[SrcLine], start: usize) -> Result<(Hunk, usize), S
         new_first
     };
     if kind == b'd' {
-        new_first += 1;
+        new_first = new_first
+            .checked_add(1)
+            .ok_or_else(|| malformed(lines, start))?;
     }
-    let repl_lines = new_last - new_first + 1;
+    let repl_lines = span_len(new_last, new_first).ok_or_else(|| malformed(lines, start))?;
     let mut index = start + 1;
     let mut old_lines = Vec::new();
     for n in 0..ptrn_lines {
@@ -1538,7 +1553,9 @@ fn parse_context_hunk(
     // omitted one-line replacement is still filled, then rejected when the
     // pattern has no context line to copy.
     if !repl_missing && !some_context && fillcnt == 1 {
-        old_first += 1;
+        old_first = old_first.checked_add(1).ok_or_else(|| {
+            format!("replacement text or line numbers mangled in hunk at line {hunk_beg}")
+        })?;
         ptrn_lines = 0;
         fillcnt = 0;
     }
@@ -1764,7 +1781,7 @@ fn context_counts(bytes: &[u8]) -> Option<(i64, i64)> {
         if first == 0 && last == 0 {
             first = 1;
         }
-        let count = last - first + 1;
+        let count = span_len(last, first)?;
         if count < 0 {
             return None;
         }
@@ -2325,6 +2342,27 @@ mod tests {
         let forced = parse_patch_ex(b"3d2\n.\n", false, crate::cli::ForcedDiff::Ed, false).unwrap();
         assert!(forced.files.is_empty());
         assert!(forced.only_garbage);
+    }
+
+    #[test]
+    fn max_normal_line_numbers_are_malformed() {
+        // i64::MAX in a normal header used to overflow in debug and wrap in
+        // release. Each of these is a clean malformed patch instead.
+        let samples: &[&[u8]] = &[
+            b"9223372036854775807a1\n> x\n",
+            b"0,9223372036854775807c1\n< x\n",
+            b"1d9223372036854775807\n< x\n",
+            b"1c0,9223372036854775807\n< x\n---\n> y\n",
+        ];
+        for input in samples {
+            let parsed = parse_patch(input).unwrap();
+            let err = parsed.files[0].parse_error.as_deref().unwrap_or("");
+            assert!(
+                err.contains("malformed patch"),
+                "{} -> {err}",
+                String::from_utf8_lossy(input)
+            );
+        }
     }
 
     fn assert_garbage(input: &[u8], forced: ForcedDiff) {
