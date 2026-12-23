@@ -1,0 +1,24 @@
+[package]
+name = "patch-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+
+[dependencies.patch]
+path = ".."
+
+# Its own workspace, so the stable build of patch-rs never sees this crate.
+[workspace]
+
+[[bin]]
+name = "patch"
+path = "fuzz_targets/patch.rs"
+test = false
+doc = false
+bench = false
