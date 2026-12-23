@@ -74,6 +74,7 @@ Coverage columns added 2026-11-26. New rows include C lines %, C branches %, Rus
 | 2026-12-22 14:02 | `71d5d3b` | 59 pass | clean | 47/49 | 33/33 | 47/49 | 76.5% | 65.4% | 79.0% | 66.8% | PR #117 merged Dec 22: Match a context line that carries a No newline marker without using fuzz |
 | 2026-12-23 15:38 | `1d1371b` | 59 pass | clean | 47/49 | 33/33 | 47/49 | 76.5% | 65.4% | 79.0% | 66.8% | PR #118 merged Dec 23: Add a cargo-fuzz target for patch-rs (darkcomb #121) |
 | 2026-12-23 16:03 | `6642017` | 59 pass | clean | 47/49 | 33/33 | 47/49 | 76.5% | 65.4% | 79.0% | 66.8% | PR #121 merged Dec 23: Put the patch-rs 47/49 score on the README first screen |
+| 2026-12-23 16:25 | `ec8462b` | 59 pass | clean | 47/49 | 42/42 | 47/49 | 76.5% | 65.4% | 79.0% | 66.8% | PR #122 merged Dec 23: Starter cases for -l, -E, --dry-run, -s, -d, -i, two-file patches, -p2 and --strip-trailing-cr (edits protected tests/) |
 
 ## Upstream C bugs fixed
 
