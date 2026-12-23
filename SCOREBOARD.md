@@ -72,6 +72,7 @@ Coverage columns added 2026-11-26. New rows include C lines %, C branches %, Rus
 | 2026-12-02 14:50 | `475d435` | 57 pass | clean | 47/49 | 33/33 | 47/49 | 76.5% | 65.4% | 79.0% | 66.7% | PR #114 merged Dec 2: Report a patch that ends in the middle of a hunk with GNU's fatal messages |
 | 2026-12-04 19:20 | `6be3cfe` | 57 pass | clean | 47/49 | 33/33 | 47/49 | 76.5% | 65.4% | 79.0% | 66.7% | PR #115 merged Dec 4: Add a [site] section to repo-index.toml |
 | 2026-12-22 14:02 | `71d5d3b` | 59 pass | clean | 47/49 | 33/33 | 47/49 | 76.5% | 65.4% | 79.0% | 66.8% | PR #117 merged Dec 22: Match a context line that carries a No newline marker without using fuzz |
+| 2026-12-23 15:38 | `1d1371b` | 59 pass | clean | 47/49 | 33/33 | 47/49 | 76.5% | 65.4% | 79.0% | 66.8% | PR #118 merged Dec 23: Add a cargo-fuzz target for patch-rs (darkcomb #121) |
 
 ## Upstream C bugs fixed
 
