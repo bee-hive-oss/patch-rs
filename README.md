@@ -1,5 +1,19 @@
 # patch-rs
 
+[![CI](https://img.shields.io/github/actions/workflow/status/bee-hive-oss/patch-rs/.github/workflows/ci.yml?branch=main&label=CI)](https://github.com/bee-hive-oss/patch-rs/blob/main/.github/workflows/ci.yml)
+[![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
+[![47/49](https://img.shields.io/badge/official_suite-47%2F49-brightgreen)](SCOREBOARD.md)
+
+Part of [Bee Hive OSS](https://beehive-oss.pages.dev).
+
+patch-rs matches GNU patch 2.8.1 on the official suite at 47/49. GNU patch
+2.8.1 scores 47/49 on that same suite, because upstream marks two tests as
+expected failures. The full history is in [SCOREBOARD.md](SCOREBOARD.md).
+
+On a reverse delete, an absolute path that would create a file outside the
+work tree is refused. That fix is public in
+[pull 22](https://github.com/bee-hive-oss/patch-rs/pull/22).
+
 A faithful Rust port of [GNU patch](https://www.gnu.org/software/patch/) 2.8.1.
 The program is meant to match GNU patch: the same messages, exit codes, and
 files written. It does not add features beyond that port.
