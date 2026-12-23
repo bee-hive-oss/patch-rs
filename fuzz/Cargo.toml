@@ -13,6 +13,9 @@ libfuzzer-sys = "0.4"
 [dependencies.patch]
 path = ".."
 
+[dependencies.libc]
+version = "0.2"
+
 # Its own workspace, so the stable build of patch-rs never sees this crate.
 [workspace]
 

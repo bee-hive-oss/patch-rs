@@ -1,4 +1,4 @@
-//! cargo-fuzz target for patch-rs (darkcomb #121).
+//! cargo-fuzz target for patch-rs (darkcomb #121, #136).
 //!
 //! Each input is one raw patch file, the same bytes the C AFL fuzzer feeds
 //! GNU patch on stdin, so the corpus is shared with `targets/patch/corpus/`
@@ -9,12 +9,19 @@
 //! (`containers/gnu-patch-seeds/orig` in darkcomb), in memory. A Rust panic
 //! is a crash. Built and run with nightly Rust only; patch-rs itself stays on
 //! stable.
+//!
+//! Differential oracle (darkcomb #136): after the in-memory pass, the same
+//! input runs through GNU patch 2.8.1 and through patch-rs with the C
+//! fuzzer's `--dry-run -p0` staging. A new disagreement aborts, which
+//! libFuzzer saves as a crash; known divergences do not. See `oracle.rs`.
 
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
 use patch::apply::{apply_hunk, locate_hunk, spew_rest, split_file};
 use patch::diff::parse_patch;
+
+mod oracle;
 
 /// The originals staged beside the C fuzzer's stdin, embedded at build time.
 const ORIGINALS: [&[u8]; 3] = [
@@ -48,17 +55,17 @@ fn apply_to(hunks: &[patch::diff::Hunk], original: &[u8]) {
 }
 
 fuzz_target!(|data: &[u8]| {
-    let Ok(parsed) = parse_patch(data) else {
-        return;
-    };
-    for file in &parsed.files {
-        if file.hunks.is_empty() {
-            continue;
+    if let Ok(parsed) = parse_patch(data) {
+        for file in &parsed.files {
+            if file.hunks.is_empty() {
+                continue;
+            }
+            for original in ORIGINALS {
+                apply_to(&file.hunks, original);
+            }
+            // The patch text itself as an original reaches other locate paths.
+            apply_to(&file.hunks, data);
         }
-        for original in ORIGINALS {
-            apply_to(&file.hunks, original);
-        }
-        // The patch text itself as an original reaches other locate paths.
-        apply_to(&file.hunks, data);
     }
+    oracle::check(data);
 });
