@@ -1,0 +1,9 @@
+{
+  "args": [
+    "-p2"
+  ],
+  "files": {
+    "a.txt": "one\ntwo\nthree\n"
+  },
+  "stdin": "--- x/y/a.txt\n+++ x/y/a.txt\n@@ -1,3 +1,3 @@\n one\n-two\n+TWO\n three\n"
+}
