@@ -144,6 +144,8 @@ pub struct FilePatch {
     /// Set when a later hunk in this file is malformed. Earlier hunks are
     /// still applied; GNU patch dies when it reads the bad hunk.
     pub parse_error: Option<String>,
+    /// The patch input stops inside this file, on a line without a newline.
+    pub ends_mid_line: bool,
     /// Drop a trailing CR from hunk lines. Cleared by `--binary`.
     pub strip_trailing_cr: bool,
     /// First word after `Prereq:`, the way GNU stores `revision`.
@@ -281,6 +283,10 @@ fn parse_one(
     forced: ForcedDiff,
     binary: bool,
 ) -> Result<(Option<FilePatch>, usize), String> {
+    // GNU `pget_line` drops a last line that has no newline. The "\" marker
+    // still counts there. Ed scripts keep the line.
+    let cut = matches!(lines.last(), Some(last) if !last.nl && !last.raw.starts_with(b"\\"));
+    let end = lines.len() - usize::from(cut);
     let mut index = start;
     let mut old_name = None;
     let mut new_name = None;
@@ -314,6 +320,10 @@ fn parse_one(
         let text = line_str(line);
         let trimmed = trim_indent(&text);
 
+        if index == end && !is_ed_command(trimmed.as_bytes()) {
+            index += 1;
+            break;
+        }
         if trimmed.starts_with("diff --git ") {
             if saw_header || extended || !hunks.is_empty() {
                 break;
@@ -466,7 +476,7 @@ fn parse_one(
         if is_star_separator(&trimmed)
             && !need_header
             && force_accepts(forced, DiffKind::Context)
-            && let Some(next) = lines.get(index + 1)
+            && let Some(next) = lines[..end].get(index + 1)
         {
             let (next_indent, _) = line_indent(&next.raw);
             let next_trim = trim_indent(&line_str(next));
@@ -526,14 +536,8 @@ fn parse_one(
             strip_cr = line_has_cr(&lines[at]);
             index = at;
             kind = Some(DiffKind::Ed);
-        } else if extended || git {
-            kind = Some(DiffKind::Unified);
-        } else if saw_header {
-            // Headers without a hunk are still a (empty) diff when they came
-            // from git. A bare `---` with nothing after it is garbage.
-            if !git {
-                return Ok((None, start));
-            }
+        } else if extended {
+            // A git diff without hunks can still change a mode or a name.
             kind = Some(DiffKind::Unified);
         } else {
             return Ok((None, start));
@@ -557,6 +561,7 @@ fn parse_one(
     } else {
         lines
     };
+    let src = if kind == DiffKind::Ed { src } else { &src[..end] };
 
     match kind {
         DiffKind::Unified => {
@@ -664,6 +669,9 @@ fn parse_one(
         report_line,
         strip_cr,
     );
+    file.ends_mid_line = end < lines.len()
+        && kind != DiffKind::Ed
+        && (index >= end || parse_error.is_some());
     file.parse_error = parse_error;
     file.prereq = prereq;
     file.prereq_multi = prereq_multi;
@@ -714,6 +722,7 @@ fn finish(
         leading,
         report_line,
         parse_error: None,
+        ends_mid_line: false,
         strip_trailing_cr,
         prereq: None,
         prereq_multi: 0,
