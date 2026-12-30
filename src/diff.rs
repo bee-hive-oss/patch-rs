@@ -869,35 +869,14 @@ fn parse_unified_hunk(lines: &[SrcLine], start: usize) -> Result<(Hunk, usize), 
     if bytes.len() < 4 {
         return Err(malformed(lines, start));
     }
-    let mut s = 4usize; // past "@@ -"
-    let (old_first, next) = scan_linenum(bytes, s).ok_or_else(|| malformed(lines, start))?;
-    s = next;
-    let (mut old_first, ptrn_lines) = if s < bytes.len() && bytes[s] == b',' {
-        let (count, next) = scan_linenum(bytes, s + 1).ok_or_else(|| malformed(lines, start))?;
-        s = next;
-        (old_first, count)
-    } else {
-        (old_first, 1)
-    };
-    if s < bytes.len() && bytes[s] == b' ' {
-        s += 1;
-    }
+    // Past "@@ -".
+    let (mut old_first, ptrn_lines, mut s) = scan_range(bytes, 4, lines, start)?;
     if s >= bytes.len() || bytes[s] != b'+' {
         return Err(malformed(lines, start));
     }
     s += 1;
-    let (new_first, next) = scan_linenum(bytes, s).ok_or_else(|| malformed(lines, start))?;
+    let (mut new_first, repl_lines, next) = scan_range(bytes, s, lines, start)?;
     s = next;
-    let (mut new_first, repl_lines) = if s < bytes.len() && bytes[s] == b',' {
-        let (count, next) = scan_linenum(bytes, s + 1).ok_or_else(|| malformed(lines, start))?;
-        s = next;
-        (new_first, count)
-    } else {
-        (new_first, 1)
-    };
-    if s < bytes.len() && bytes[s] == b' ' {
-        s += 1;
-    }
     if s >= bytes.len() || bytes[s] != b'@' {
         return Err(malformed(lines, start));
     }
@@ -915,15 +894,12 @@ fn parse_unified_hunk(lines: &[SrcLine], start: usize) -> Result<(Hunk, usize), 
         // A single `@` is enough for GNU after the counts; a second is usual.
         Vec::new()
     };
+    // `scan_range` left room for the 1.
     if ptrn_lines == 0 {
-        old_first = old_first
-            .checked_add(1)
-            .ok_or_else(|| malformed(lines, start))?;
+        old_first += 1;
     }
     if repl_lines == 0 {
-        new_first = new_first
-            .checked_add(1)
-            .ok_or_else(|| malformed(lines, start))?;
+        new_first += 1;
     }
 
     let mut body: Vec<(u8, Vec<u8>, bool)> = Vec::new();
@@ -984,14 +960,14 @@ fn parse_unified_hunk(lines: &[SrcLine], start: usize) -> Result<(Hunk, usize), 
         match ch {
             b'-' => {
                 if got_old >= ptrn_lines {
-                    return Err(malformed(lines, start));
+                    return Err(malformed(lines, index - 1));
                 }
                 body.push((b'-', text, true));
                 got_old += 1;
             }
             b' ' => {
-                if got_old >= ptrn_lines {
-                    return Err(malformed(lines, start));
+                if got_old >= ptrn_lines || got_new >= repl_lines {
+                    return Err(malformed(lines, index - 1));
                 }
                 body.push((b' ', text, true));
                 got_old += 1;
@@ -999,12 +975,12 @@ fn parse_unified_hunk(lines: &[SrcLine], start: usize) -> Result<(Hunk, usize), 
             }
             b'+' => {
                 if got_new >= repl_lines {
-                    return Err(malformed(lines, start));
+                    return Err(malformed(lines, index - 1));
                 }
                 body.push((b'+', text, false));
                 got_new += 1;
             }
-            _ => return Err(malformed(lines, start)),
+            _ => return Err(malformed(lines, index - 1)),
         }
         if is_context {
             context_run += 1;
@@ -1021,6 +997,7 @@ fn parse_unified_hunk(lines: &[SrcLine], start: usize) -> Result<(Hunk, usize), 
     // and drops that line's newline when the line has text besides the
     // newline (1 < chars_read). An empty last line does not peek, so the
     // marker stays for whatever follows the hunk, as before.
+    let last_line = index - 1;
     if index < lines.len() && lines[index].raw.first() == Some(&b'\\') {
         let last_has_text = body
             .last()
@@ -1040,7 +1017,7 @@ fn parse_unified_hunk(lines: &[SrcLine], start: usize) -> Result<(Hunk, usize), 
         } else if chopped_blank {
             return Err(malformed_blank(lines));
         } else {
-            return Err(malformed(lines, start));
+            return Err(malformed(lines, last_line));
         }
     }
     let suffix_context = context_run;
@@ -1050,7 +1027,7 @@ fn parse_unified_hunk(lines: &[SrcLine], start: usize) -> Result<(Hunk, usize), 
         ch: b'*',
         text: format!(
             "*** {old_first},{end} ****\n",
-            end = old_first + ptrn_lines - 1
+            end = old_first + (ptrn_lines - 1)
         )
         .into_bytes(),
     });
@@ -1072,7 +1049,7 @@ fn parse_unified_hunk(lines: &[SrcLine], start: usize) -> Result<(Hunk, usize), 
         ch: b'=',
         text: format!(
             "--- {new_first},{end} ----\n",
-            end = new_first + repl_lines - 1
+            end = new_first + (repl_lines - 1)
         )
         .into_bytes(),
     });
@@ -1120,25 +1097,61 @@ fn malformed_blank(lines: &[SrcLine]) -> String {
     format!("malformed patch at line {num}:  \n")
 }
 
-fn scan_linenum(bytes: &[u8], mut index: usize) -> Option<(i64, usize)> {
-    if index >= bytes.len() || !bytes[index].is_ascii_digit() {
-        return None;
-    }
-    let mut value = 0i64;
+/// Read the number at `index` and the blanks around it, like GNU
+/// `scan_linenum`. `at` is the patch line that an error names.
+fn scan_linenum(
+    bytes: &[u8],
+    mut index: usize,
+    lines: &[SrcLine],
+    at: usize,
+) -> Result<(i64, usize), String> {
+    let blanks = |from: usize| bytes[from..].iter().take_while(|b| is_blank(**b)).count();
+    index += blanks(index);
+    let start = index;
+    let mut value = Some(0i64);
     while index < bytes.len() && bytes[index].is_ascii_digit() {
-        value = value
-            .saturating_mul(10)
-            .saturating_add(i64::from(bytes[index] - b'0'));
+        let digit = i64::from(bytes[index] - b'0');
+        value = value.and_then(|value| value.checked_mul(10)?.checked_add(digit));
         index += 1;
     }
-    Some((value, index))
+    let digits = String::from_utf8_lossy(&bytes[start..index]);
+    let what = match value {
+        _ if digits.is_empty() => "missing line number".to_string(),
+        Some(value) => return Ok((value, index + blanks(index))),
+        None => format!("line number {digits} is too large"),
+    };
+    let line = &lines[at];
+    Err(format!("{what} at line {}: {}\n", line.num, line_str(line)))
 }
 
-/// `last - first + 1` without wrapping. A delete such as `1,3d0` is
-/// `0 - 1 + 1`, which fits. `0,i64::MAX` does not.
+/// Read `FIRST` or `FIRST,COUNT` of a unified hunk header.
+fn scan_range(
+    bytes: &[u8],
+    index: usize,
+    lines: &[SrcLine],
+    at: usize,
+) -> Result<(i64, i64, usize), String> {
+    let (first, next) = scan_linenum(bytes, index, lines, at)?;
+    if bytes.get(next) != Some(&b',') {
+        return Ok((first, 1, next));
+    }
+    let (count, next) = scan_linenum(bytes, next + 1, lines, at)?;
+    if !range_fits(first, count) {
+        return Err(malformed(lines, at));
+    }
+    Ok((first, count, next))
+}
+
+/// GNU calls a hunk malformed when the line after it has no valid number.
+fn range_fits(first: i64, count: i64) -> bool {
+    first < i64::MAX - count
+}
+
+/// `last - first + 1`, which is 0 for `2,1`. `None` when the range runs
+/// backwards or the length does not fit.
 fn span_len(last: i64, first: i64) -> Option<i64> {
     let wide = i128::from(last) - i128::from(first) + 1;
-    i64::try_from(wide).ok()
+    i64::try_from(wide).ok().filter(|count| *count >= 0)
 }
 
 fn note_range_nonexistent(
@@ -1175,9 +1188,9 @@ fn note_range_nonexistent(
 fn parse_normal_hunk(lines: &[SrcLine], start: usize) -> Result<(Hunk, usize), String> {
     let header = trim_indent(&line_str(&lines[start]));
     let bytes = header.as_bytes();
-    let (mut old_first, mut s) = scan_linenum(bytes, 0).ok_or_else(|| malformed(lines, start))?;
+    let (mut old_first, mut s) = scan_linenum(bytes, 0, lines, start)?;
     let ptrn_lines = if s < bytes.len() && bytes[s] == b',' {
-        let (last, next) = scan_linenum(bytes, s + 1).ok_or_else(|| malformed(lines, start))?;
+        let (last, next) = scan_linenum(bytes, s + 1, lines, start)?;
         s = next;
         span_len(last, old_first).ok_or_else(|| malformed(lines, start))?
     } else if s < bytes.len() && bytes[s] == b'a' {
@@ -1192,20 +1205,21 @@ fn parse_normal_hunk(lines: &[SrcLine], start: usize) -> Result<(Hunk, usize), S
             .ok_or_else(|| malformed(lines, start))?;
     }
     s += 1;
-    let (mut new_first, next) = scan_linenum(bytes, s).ok_or_else(|| malformed(lines, start))?;
+    let (mut new_first, next) = scan_linenum(bytes, s, lines, start)?;
     s = next;
     let new_last = if s < bytes.len() && bytes[s] == b',' {
-        let (last, _) = scan_linenum(bytes, s + 1).ok_or_else(|| malformed(lines, start))?;
+        let (last, _) = scan_linenum(bytes, s + 1, lines, start)?;
         last
     } else {
         new_first
     };
+    let mut repl_lines = span_len(new_last, new_first)
+        .filter(|count| *count > 0 && range_fits(new_first, *count))
+        .ok_or_else(|| malformed(lines, start))?;
     if kind == b'd' {
-        new_first = new_first
-            .checked_add(1)
-            .ok_or_else(|| malformed(lines, start))?;
+        new_first += 1;
+        repl_lines -= 1;
     }
-    let repl_lines = span_len(new_last, new_first).ok_or_else(|| malformed(lines, start))?;
     let mut index = start + 1;
     let mut old_lines = Vec::new();
     for n in 0..ptrn_lines {
@@ -1266,7 +1280,7 @@ fn parse_normal_hunk(lines: &[SrcLine], start: usize) -> Result<(Hunk, usize), S
     }
     let mut hunk_lines = vec![HunkLine {
         ch: b'*',
-        text: format!("*** {old_first},{}\n", old_first + ptrn_lines - 1).into_bytes(),
+        text: format!("*** {old_first},{}\n", old_first + (ptrn_lines - 1)).into_bytes(),
     }];
     for text in old_lines {
         hunk_lines.push(HunkLine { ch: b'-', text });
@@ -1379,7 +1393,7 @@ fn parse_context_hunk(
     let header = header_text.as_bytes();
     let stars = header_text.contains("****");
     let indent = line_indent(lines[start].raw.as_slice()).0;
-    let (old_first, ptrn_lines) = context_counts(header).ok_or_else(|| malformed(lines, start))?;
+    let (old_first, ptrn_lines) = context_counts(header, lines, start)?;
     let old_nonexistent = zero_range_says(header, old_stamp);
     let hunk_beg = lines[start].num;
     let mut slots = vec![Some(marked_line(b'*', header, true))];
@@ -1442,9 +1456,9 @@ fn parse_context_hunk(
     if at != expected {
         if at == 1 {
             ptrn_missing = true;
-            while slots.len() < ptrn_lines as usize + 1 {
-                slots.push(None);
-            }
+            // The old lines are copied from the new ones, so more slots than
+            // patch lines are never filled. Do not let a header size memory.
+            slots.resize(ptrn_lines.min(lines.len() as i64) as usize + 1, None);
             ptrn_prefix = -1;
             ptrn_suffix = -1;
             filldst = 1;
@@ -1464,7 +1478,7 @@ fn parse_context_hunk(
     }
 
     let dash = stripped(&lines[index], indent);
-    let (new_first, repl_lines) = context_counts(&dash).ok_or_else(|| malformed(lines, index))?;
+    let (new_first, repl_lines) = context_counts(&dash, lines, index)?;
     let repl_beginning = slots.len();
     slots.push(Some(marked_line(b'=', &dash, lines[index].nl)));
     if fillcnt != 0 {
@@ -1768,42 +1782,32 @@ fn strip_indent_cols(raw: &[u8], indent: i64) -> &[u8] {
     &raw[index..]
 }
 
-fn context_counts(bytes: &[u8]) -> Option<(i64, i64)> {
+fn context_counts(bytes: &[u8], lines: &[SrcLine], at: usize) -> Result<(i64, i64), String> {
     let mut s = 0usize;
     while s < bytes.len() && !bytes[s].is_ascii_digit() {
         s += 1;
         if s > 16 {
-            return None;
+            return Err(malformed(lines, at));
         }
     }
-    let (mut first, next) = scan_linenum_blank(bytes, s)?;
+    let (mut first, next) = scan_linenum(bytes, s, lines, at)?;
     s = next;
-    if s < bytes.len() && bytes[s] == b',' {
-        let (last, _) = scan_linenum_blank(bytes, s + 1)?;
+    let count = if s < bytes.len() && bytes[s] == b',' {
+        let (last, _) = scan_linenum(bytes, s + 1, lines, at)?;
         if first == 0 && last == 0 {
             first = 1;
         }
-        let count = span_len(last, first)?;
-        if count < 0 {
-            return None;
-        }
-        Some((first, count))
+        span_len(last, first)
     } else if first == 0 {
-        Some((1, 0))
+        first = 1;
+        Some(0)
     } else {
-        Some((first, 1))
-    }
-}
-
-fn scan_linenum_blank(bytes: &[u8], mut index: usize) -> Option<(i64, usize)> {
-    while index < bytes.len() && is_blank(bytes[index]) {
-        index += 1;
-    }
-    let (value, mut next) = scan_linenum(bytes, index)?;
-    while next < bytes.len() && is_blank(bytes[next]) {
-        next += 1;
-    }
-    Some((value, next))
+        Some(1)
+    };
+    count
+        .filter(|count| range_fits(first, *count))
+        .map(|count| (first, count))
+        .ok_or_else(|| malformed(lines, at))
 }
 
 fn zero_range_says(header: &[u8], stamp: i64) -> u8 {
@@ -2388,6 +2392,58 @@ mod tests {
                 String::from_utf8_lossy(input)
             );
         }
+    }
+
+    fn first_error(input: &str) -> String {
+        let parsed = parse_patch(input.as_bytes()).unwrap();
+        parsed.files[0].parse_error.clone().unwrap_or_default()
+    }
+
+    #[test]
+    fn impossible_line_ranges_are_errors() {
+        const MAX: i64 = i64::MAX;
+        let unified = |head: &str| format!("--- f\n+++ f\n{head}\n-a\n+b\n");
+        let context = |old: &str| {
+            format!("*** f\n--- f\n***************\n*** {old} ****\n! a\n--- 1 ----\n! b\n")
+        };
+        for (patch, line) in [
+            ("1c3,1\n< a\n---\n> b\n".to_string(), 1),
+            ("1a3,1\n> b\n".to_string(), 1),
+            ("3,1d1\n< a\n".to_string(), 1),
+            (format!("1c{MAX}\n< a\n---\n> b\n"), 1),
+            (unified(&format!("@@ -{MAX},1 +1 @@")), 3),
+            (unified(&format!("@@ -1 +{MAX},1 @@")), 3),
+            (context(&MAX.to_string()), 4),
+        ] {
+            let err = first_error(&patch);
+            assert!(err.starts_with(&format!("malformed patch at line {line}: ")), "{patch}{err}");
+        }
+        let err = first_error(&unified("@@ -99999999999999999999 +1 @@"));
+        assert!(err.starts_with("line number 99999999999999999999 is too large at line 3: "), "{err}");
+        let err = first_error(&unified("@@ -1,x +1 @@"));
+        assert!(err.starts_with("missing line number at line 3: "), "{err}");
+        // GNU also takes blanks around the numbers.
+        assert_eq!(first_error(&unified("@@ -1  + 1 @@")), "");
+    }
+
+    #[test]
+    fn huge_context_range_does_not_size_memory() {
+        let err = first_error(
+            "*** f\n--- f\n***************\n*** 1,99999999999 ****\n--- 1 ----\n+ a\n",
+        );
+        assert!(err.starts_with("replacement text or line numbers mangled"), "{err}");
+    }
+
+    #[test]
+    fn malformed_hunk_names_the_bad_line() {
+        let err = first_error("--- f\n+++ f\n@@ -1 +1,2 @@\n a\n-b\n+c\n");
+        assert_eq!(err, "malformed patch at line 5: -b\n");
+        // A context line counts on both sides.
+        let err = first_error("--- f\n+++ f\n@@ -1,3 +0,0 @@\n-a\n b\n-c\n");
+        assert_eq!(err, "malformed patch at line 5:  b\n");
+        // Nothing but context, with a marker behind it.
+        let err = first_error("--- f\n+++ f\n@@ -1 +1 @@\n a\n\\ No newline at end of file\n");
+        assert_eq!(err, "malformed patch at line 4:  a\n");
     }
 
     fn assert_garbage(input: &[u8], forced: ForcedDiff) {
