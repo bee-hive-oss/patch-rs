@@ -1,0 +1,9 @@
+{
+  "args": [
+    "foo"
+  ],
+  "files": {
+    "foo": "one\ntwo\nthree\nfour\n"
+  },
+  "stdin": "2d\nw !touch marker_w\nr !echo INJECTED\ne !touch marker_e\n1a\nX\n.\n"
+}

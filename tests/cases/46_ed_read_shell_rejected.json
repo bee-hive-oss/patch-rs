@@ -1,0 +1,10 @@
+{
+  "args": [
+    "-e",
+    "foo"
+  ],
+  "files": {
+    "foo": "one\ntwo\nthree\nfour\n"
+  },
+  "stdin": "2d\nr !echo INJECTED\n"
+}

@@ -1,0 +1,9 @@
+{
+  "args": [
+    "foo"
+  ],
+  "files": {
+    "foo": "one\ntwo\nthree\nfour\n"
+  },
+  "stdin": "1d\n!echo hi > marker\n2a\nX\n.\n"
+}

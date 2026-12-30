@@ -603,38 +603,40 @@ fn parse_one(
             }
         }
         DiffKind::Ed => {
+            // Follow GNU do_ed_script: copy a line in command position only
+            // when it is an ed command, copy a/c/i text through the lone
+            // ".", and stop on the first other line in command position.
+            let mut in_text = false;
             while index < src.len() {
                 let text = line_str(&src[index]);
                 let trimmed = trim_indent(&text);
+                if in_text {
+                    push_raw(&mut ed_script, &src[index]);
+                    index += 1;
+                    if trimmed == "." {
+                        in_text = false;
+                    }
+                    continue;
+                }
                 if (is_minus_header(trimmed.as_bytes()) || trimmed.starts_with("diff "))
                     && !ed_script.is_empty()
                 {
                     break;
                 }
-                if is_ed_command(trimmed.as_bytes()) || !ed_script.is_empty() {
+                if let Some(letter) = ed_command_letter(trimmed.as_bytes()) {
                     push_raw(&mut ed_script, &src[index]);
-                    let done = trimmed == ".";
                     index += 1;
-                    if done {
-                        // Keep reading until the next file header.
-                        while index < src.len() {
-                            let next = trim_indent(&line_str(&src[index]));
-                            if is_minus_header(next.as_bytes())
-                                || next.starts_with("diff ")
-                                || is_star_header(next.as_bytes())
-                            {
-                                break;
-                            }
-                            if is_ed_command(next.as_bytes()) {
-                                break;
-                            }
-                            index += 1;
-                        }
-                        break;
+                    if matches!(letter, b'a' | b'c' | b'i') {
+                        in_text = true;
                     }
                     continue;
                 }
-                index += 1;
+                if ed_script.is_empty() {
+                    index += 1;
+                    continue;
+                }
+                // Leave the parser on this line, as GNU next_intuit_at does.
+                break;
             }
         }
         DiffKind::GitBinary => {}
@@ -1888,27 +1890,50 @@ fn without_trailing_cr(bytes: &[u8]) -> &[u8] {
 }
 
 fn is_ed_command(bytes: &[u8]) -> bool {
+    ed_command_letter(bytes).is_some()
+}
+
+/// GNU get_ed_command_letter: optional address or range, then a, c, d, i,
+/// or s/.//, then optional blanks. a and i take no range.
+fn ed_command_letter(bytes: &[u8]) -> Option<u8> {
     let bytes = without_trailing_cr(bytes);
     let mut s = 0usize;
+    let mut pair = false;
     if s < bytes.len() && bytes[s].is_ascii_digit() {
         while s < bytes.len() && bytes[s].is_ascii_digit() {
             s += 1;
         }
         if s < bytes.len() && bytes[s] == b',' {
+            pair = true;
             s += 1;
             if s >= bytes.len() || !bytes[s].is_ascii_digit() {
-                return false;
+                return None;
             }
             while s < bytes.len() && bytes[s].is_ascii_digit() {
                 s += 1;
             }
         }
     }
-    if s >= bytes.len() || !matches!(bytes[s], b'a' | b'c' | b'd' | b'i') {
-        return false;
+    if s >= bytes.len() {
+        return None;
     }
+    let letter = bytes[s];
     s += 1;
-    s == bytes.len()
+    match letter {
+        b'a' | b'i' if pair => return None,
+        b'a' | b'c' | b'd' | b'i' => {}
+        b's' => {
+            if !bytes[s..].starts_with(b"/.//") {
+                return None;
+            }
+            s += 4;
+        }
+        _ => return None,
+    }
+    while s < bytes.len() && matches!(bytes[s], b' ' | b'\t') {
+        s += 1;
+    }
+    if s == bytes.len() { Some(letter) } else { None }
 }
 
 fn looks_normal_body(lines: &[SrcLine], command: usize) -> bool {
@@ -2516,5 +2541,56 @@ mod tests {
             parse_error_of(early),
             "Premature '---' at line 7; check line numbers at line 4"
         );
+    }
+
+    fn ed_script_forced(input: &[u8]) -> Vec<u8> {
+        let parsed = parse_patch_ex(input, false, ForcedDiff::Ed, false).unwrap();
+        parsed.files[0].ed_script.clone()
+    }
+
+    #[test]
+    fn ed_script_stops_at_non_ed_command() {
+        assert_eq!(ed_script_forced(b"2d
+!echo hi > marker
+"), b"2d
+");
+    }
+
+    #[test]
+    fn ed_script_stops_at_w_r_e_shell_lines() {
+        for line in ["w !touch marker", "r !echo hi", "e !touch marker"] {
+            let input = format!("2d
+{line}
+");
+            assert_eq!(ed_script_forced(input.as_bytes()), b"2d
+", "{line}");
+        }
+    }
+
+    #[test]
+    fn ed_script_keeps_bang_text_inside_change_body() {
+        assert_eq!(
+            ed_script_forced(b"1c
+ONE
+!echo hi
+.
+"),
+            b"1c
+ONE
+!echo hi
+.
+"
+        );
+    }
+
+    #[test]
+    fn ed_script_accepts_s_dot_slash_slash() {
+        assert_eq!(ed_script_forced(b"s/.//
+"), b"s/.//
+");
+        assert_eq!(ed_script_forced(b"2d
+!echo hi
+"), b"2d
+");
     }
 }
