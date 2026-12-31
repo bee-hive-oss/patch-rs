@@ -16,7 +16,7 @@ use crate::merge;
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, IsTerminal, Read, Write};
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -333,6 +333,22 @@ impl<'a> Engine<'a> {
         }
         let outname = self.out_name(file, &names, &pick, reverse);
         if self.refuse_unsafe_path(&pick, &outname) {
+            self.somefailed = true;
+            self.seen_file = true;
+            return Ok(());
+        }
+        // shortcut: names are `String`, and bytes that are not UTF-8 became
+        // U+FFFD. Refuse the name instead of creating a file with another one;
+        // supporting such names needs `OsString` names throughout.
+        let from_args = outname == self.opt.original || outname == self.opt.output;
+        if let Some(out) = &outname
+            && out.contains('\u{fffd}')
+            && !from_args
+        {
+            self.say(&format!(
+                "File name {} is not valid UTF-8 -- skipping patch\n",
+                self.opt.quote(out)
+            ));
             self.somefailed = true;
             self.seen_file = true;
             return Ok(());
@@ -676,7 +692,7 @@ impl<'a> Engine<'a> {
         if kind == S_IFLNK {
             let target = fs::read_link(path).unwrap_or_default();
             return Ok(InputInfo {
-                data: target.to_string_lossy().into_owned().into_bytes(),
+                data: target.into_os_string().into_vec(),
                 exists: true,
                 len: meta.len(),
                 mode: meta_perm(&meta),
@@ -3000,6 +3016,45 @@ checking file h
         );
         assert_eq!(status, 0);
         assert!(!root.join("g").exists());
+    }
+
+    #[test]
+    fn bytes_that_are_not_utf8_are_kept_or_refused() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let _lock = cwd_lock().lock().unwrap_or_else(|err| err.into_inner());
+        let root = std::env::temp_dir().join(format!("patch-rs-bytes-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let _tmp = TmpGuard(root.clone());
+        let original = std::env::current_dir().unwrap();
+        let _cwd = CwdGuard(original);
+        std::env::set_current_dir(&root).unwrap();
+
+        let patch = root.join("d.diff");
+        fs::write(&patch, b"--- /dev/null\n+++ b/n\xe4\n@@ -0,0 +1 @@\n+x\n").unwrap();
+        let (status, output) = apply_in_dir(&patch, &["-p1"]);
+        assert_eq!(output, "File name n\u{fffd} is not valid UTF-8 -- skipping patch\n");
+        assert_eq!(status, 1);
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+
+        // On the command line U+FFFD is a character like any other.
+        fs::write("n\u{fffd}", "a\n").unwrap();
+        fs::write(&patch, "--- f\n+++ f\n@@ -1 +1 @@\n-a\n+b\n").unwrap();
+        let (status, output) = apply_in_dir(&patch, &["n\u{fffd}"]);
+        assert_eq!(status, 0, "{output}");
+        assert_eq!(fs::read("n\u{fffd}").unwrap(), b"b\n");
+
+        std::os::unix::fs::symlink(OsStr::from_bytes(b"z\xe4"), "l").unwrap();
+        fs::write(
+            &patch,
+            b"diff --git a/l b/l\nindex 1..2 120000\n--- a/l\n+++ b/l\n@@ -1 +1 @@\n-z\xe4\n\
+              \\ No newline at end of file\n+z\xf6\n\\ No newline at end of file\n",
+        )
+        .unwrap();
+        let (status, output) = apply_in_dir(&patch, &["-p1"]);
+        assert_eq!(status, 0, "{output}");
+        assert_eq!(fs::read_link("l").unwrap().as_os_str().as_bytes(), b"z\xf6");
     }
 
     #[test]

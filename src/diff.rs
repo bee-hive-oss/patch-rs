@@ -839,8 +839,7 @@ fn is_star_separator(text: &str) -> bool {
 }
 
 /// Text after a `********` separator, including the leading blank, without a newline.
-fn star_function(text: &str) -> Vec<u8> {
-    let bytes = text.as_bytes();
+fn star_function(bytes: &[u8]) -> Vec<u8> {
     let mut stars = 0usize;
     while stars < bytes.len() && bytes[stars] == b'*' {
         stars += 1;
@@ -863,9 +862,9 @@ struct ContextParse {
 }
 
 fn parse_unified_hunk(lines: &[SrcLine], start: usize) -> Result<(Hunk, usize), String> {
-    let header = line_str(&lines[start]);
-    let header = trim_indent(&header);
-    let bytes = header.as_bytes();
+    // Raw bytes: the text after `@@` can be in any encoding.
+    let header = &lines[start].raw;
+    let bytes = &header[line_indent(header).1..];
     if bytes.len() < 4 {
         return Err(malformed(lines, start));
     }
@@ -1319,7 +1318,8 @@ fn parse_context_hunks(lines: &[SrcLine], mut index: usize, old_stamp: i64) -> C
     while index < lines.len() {
         let text = trim_indent(&line_str(&lines[index]));
         if is_star_separator(&text) {
-            pending_function = star_function(&text);
+            let raw = &lines[index].raw;
+            pending_function = star_function(&raw[line_indent(raw).1..]);
             index += 1;
             continue;
         }
@@ -2315,6 +2315,17 @@ mod tests {
         let parsed = parse_patch(b"").unwrap();
         assert!(parsed.files.is_empty());
         assert!(!parsed.only_garbage);
+    }
+
+    #[test]
+    fn function_text_keeps_its_bytes() {
+        let unified = parse_patch(b"--- f\n+++ f\n@@ -1 +1 @@ f\xe4hig()\n-a\n+b\n").unwrap();
+        assert_eq!(unified.files[0].hunks[0].c_function, b" f\xe4hig()");
+        let context = parse_patch(
+            b"*** f\n--- f\n*************** f\xe4hig()\n*** 1 ****\n! a\n--- 1 ----\n! b\n",
+        )
+        .unwrap();
+        assert_eq!(context.files[0].hunks[0].c_function, b" f\xe4hig()");
     }
 
     #[test]
