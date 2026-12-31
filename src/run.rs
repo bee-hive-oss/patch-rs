@@ -1483,7 +1483,7 @@ impl Engine<'_> {
         let delete = zero
             && (self.opt.remove_empty
                 || (!self.opt.posix && says_new == 2)
-                || info.kind == S_IFLNK);
+                || patch_file_type(file) == S_IFLNK);
         let backup = self.wants_backup(applied);
         if delete {
             if self.opt.dry_run {
@@ -3441,6 +3441,29 @@ Cannot stat file 'a b', skipping backup
         assert_eq!(status, 2, "{output}");
         assert_eq!(fs::read_link("l").unwrap(), Path::new("old"));
         assert_eq!(fs::read_dir(".").unwrap().count(), 2, "only l and p");
+    }
+
+    /// `git diff -D` leaves out what a deleted link points to. Undoing that
+    /// makes no link, and the rest of the patch still applies.
+    #[test]
+    fn a_new_link_without_a_target_is_left_out() {
+        let _lock = cwd_lock().lock().unwrap_or_else(|err| err.into_inner());
+        let root = std::env::temp_dir().join(format!("patch-rs-no-target-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let _tmp = TmpGuard(root.clone());
+        let _cwd = CwdGuard(std::env::current_dir().unwrap());
+        std::env::set_current_dir(&root).unwrap();
+
+        fs::write("f", "b\n").unwrap();
+        let patch = "diff --git a/l b/l\ndeleted file mode 120000\nindex 1..0\n\
+                     diff --git a/f b/f\nindex 1..2 100644\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n-a\n+b\n";
+        fs::write("p", patch).unwrap();
+        let (status, output) = apply_in_dir(Path::new("p"), &["-p1", "-R"]);
+        assert_eq!(status, 0, "{output}");
+        assert_eq!(output, "patching symbolic link l\npatching file f\n");
+        assert_eq!(fs::read("f").unwrap(), b"a\n");
+        assert!(!Path::new("l").is_symlink());
     }
 
     /// Like GNU patch, never make a new name with a newline: no directory, no
