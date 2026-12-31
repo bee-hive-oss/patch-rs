@@ -435,9 +435,6 @@ impl<'a> Engine<'a> {
             self.say("No file to patch.  Skipping patch.\n");
             return None;
         }
-        if self.opt.verbosity == Verbosity::Silent {
-            return None;
-        }
         loop {
             let answer = self.ask("File to patch: ");
             if let Some(name) = answer_filename(&answer) {
@@ -450,7 +447,9 @@ impl<'a> Engine<'a> {
             }
             // GNU treats any answer whose first byte is not `n` as a skip.
             if !self.ask("Skip this patch? [y] ").starts_with('n') {
-                self.say("Skipping patch.\n");
+                if self.opt.verbosity != Verbosity::Silent {
+                    self.say("Skipping patch.\n");
+                }
                 return None;
             }
         }
@@ -1144,13 +1143,13 @@ impl Engine<'_> {
             return answer;
         }
         if (self.opt.posix || io::stdout().is_terminal())
-            && let Ok(mut tty) = File::open("/dev/tty")
+            && let Ok(tty) = File::open("/dev/tty")
         {
-            let mut buf = [0u8; 256];
-            if let Ok(n) = tty.read(&mut buf)
-                && n > 0
-            {
-                return String::from_utf8_lossy(&buf[..n]).into_owned();
+            let mut answer = Vec::new();
+            match io::BufRead::read_until(&mut io::BufReader::new(tty), b'\n', &mut answer) {
+                Ok(0) => self.say("EOF"),
+                Ok(_) => return String::from_utf8_lossy(&answer).into_owned(),
+                Err(_) => {}
             }
         }
         self.say("\n");
@@ -3761,6 +3760,12 @@ Skipping patch.
         assert!(output.contains("File to patch: missing\n"), "{output}");
         assert!(output.contains("Skip this patch? [y] \nSkipping patch.\n"), "{output}");
         assert!(!root.join("missing").exists());
+
+        // `-s` leaves out the hints, not the question.
+        let (status, output) = apply_answered(&root.join("u.diff"), &["-s"], &["real\n"]);
+        assert_eq!(status, 0, "{output}");
+        assert!(output.ends_with("File to patch: real\n"), "{output}");
+        assert_eq!(fs::read(root.join("real")).unwrap(), b"one\nTWO\nthree\n");
 
         fs::write(root.join("real"), "one\ntwo\nthree\n").unwrap();
         let (status, output) =
