@@ -317,7 +317,9 @@ impl<'a> Engine<'a> {
         if self.opt.verbosity == Verbosity::Verbose {
             self.say_kind(file.kind);
         }
-        if pick.name.is_none() {
+        if pick.skip {
+            // Already explained.
+        } else if pick.name.is_none() {
             if let Some(name) = self.missing_name(file) {
                 pick.name = Some(name);
             } else {

@@ -171,13 +171,10 @@ struct SrcLine {
 /// already supplied the name. `forced` is `-u`, `-c`, `-n`, or `-e`.
 pub fn parse_patch_ex(
     input: &[u8],
-    mut need_header: bool,
-    forced: ForcedDiff,
+    need_header: bool,
+    mut forced: ForcedDiff,
     binary: bool,
 ) -> Result<Parsed, String> {
-    if matches!(forced, ForcedDiff::Normal | ForcedDiff::Ed) {
-        need_header = false;
-    }
     let lines = split_lines(input);
     if lines.is_empty() {
         return Ok(Parsed {
@@ -189,6 +186,7 @@ pub fn parse_patch_ex(
     let mut files = Vec::new();
     let mut index = 0usize;
     while index < lines.len() {
+        let need_header = need_header && !matches!(forced, ForcedDiff::Normal | ForcedDiff::Ed);
         if lines[index..].iter().all(|line| line.raw.is_empty()) {
             break;
         }
@@ -210,6 +208,8 @@ pub fn parse_patch_ex(
         let file = file.unwrap();
         let stop = file.parse_error.is_some();
         files.push(file);
+        // `-u`, `-c`, `-n`, and `-e` name the format of the first diff only.
+        forced = ForcedDiff::Unspecified;
         // GNU dies when it reads a bad hunk, so nothing after it is a new file.
         if stop || next <= index {
             break;
@@ -300,7 +300,6 @@ fn parse_one(
     let mut kind = None;
     let mut hunks = Vec::new();
     let mut ed_script = Vec::new();
-    let mut saw_header = false;
     // First ed command. GNU still returns an ed script at EOF under `-u`/`-c`/`-n`.
     let mut ed_at: Option<usize> = None;
     let mut prereq: Option<String> = None;
@@ -315,16 +314,18 @@ fn parse_one(
         let trimmed = trim_indent(&text);
 
         if trimmed.starts_with("diff --git ") {
-            if saw_header || extended || !hunks.is_empty() {
+            // The patch before this one ends here if it has something to do.
+            // Other headers seen so far were text, or a diff without hunks.
+            if extended {
                 break;
             }
             need_header = false;
-            if let Some((old, new)) = git_pair(trimmed.as_bytes()) {
-                old_name = Some(old);
-                new_name = Some(new);
-            }
+            (old_name, new_name) = git_pair(trimmed.as_bytes()).unzip();
+            old_timestr.clear();
+            new_timestr.clear();
+            old_stamp = -1;
+            new_stamp = -1;
             git = true;
-            saw_header = true;
             index += 1;
             continue;
         }
@@ -392,7 +393,6 @@ fn parse_one(
         if let Some(rest) = trimmed.strip_prefix("Index:") {
             let (name, _) = fetch_name(rest.as_bytes());
             index_name = name;
-            saw_header = true;
             need_header = false;
             strip_cr = line_has_cr(line);
             index += 1;
@@ -418,7 +418,6 @@ fn parse_one(
             new_name = name;
             new_timestr = timestr;
             new_stamp = stamp;
-            saw_header = true;
             need_header = false;
             strip_cr = line_has_cr(line);
             index += 1;
@@ -429,7 +428,6 @@ fn parse_one(
             old_name = name;
             old_timestr = timestr;
             old_stamp = stamp;
-            saw_header = true;
             need_header = false;
             strip_cr = line_has_cr(line);
             index += 1;
@@ -440,7 +438,6 @@ fn parse_one(
             old_name = name;
             old_timestr = timestr;
             old_stamp = stamp;
-            saw_header = true;
             need_header = false;
             index += 1;
             continue;
@@ -507,11 +504,6 @@ fn parse_one(
                 }
             }
         }
-        if trimmed.starts_with("diff ") {
-            saw_header = true;
-            index += 1;
-            continue;
-        }
         // Leading commentary before a real header.
         index += 1;
         if index - start > lines.len() {
@@ -526,14 +518,8 @@ fn parse_one(
             strip_cr = line_has_cr(&lines[at]);
             index = at;
             kind = Some(DiffKind::Ed);
-        } else if extended || git {
-            kind = Some(DiffKind::Unified);
-        } else if saw_header {
-            // Headers without a hunk are still a (empty) diff when they came
-            // from git. A bare `---` with nothing after it is garbage.
-            if !git {
-                return Ok((None, start));
-            }
+        } else if extended {
+            // A git diff without hunks can still change a mode or a name.
             kind = Some(DiffKind::Unified);
         } else {
             return Ok((None, start));
@@ -542,7 +528,7 @@ fn parse_one(
 
     let mut kind = kind.unwrap();
     let hunk_at = index;
-    let report_line = lines.get(hunk_at).map(|line| line.num).unwrap_or(1);
+    let report_line = lines.get(hunk_at).or(lines.last()).map(|line| line.num).unwrap_or(1);
     let leading = join_lines(&lines[start..hunk_at.min(lines.len())]);
     let mut parse_error = None;
     if binary {
@@ -1952,12 +1938,14 @@ fn looks_ed_body(lines: &[SrcLine], command: usize) -> bool {
         .any(|line| line.raw == b"." || line.raw == b".\r")
 }
 
+/// The names of a `diff --git` line. With unquoted spaces it is not clear
+/// where a name ends, so there is no name unless exactly two words follow.
 fn git_pair(bytes: &[u8]) -> Option<(String, String)> {
     let rest = bytes.strip_prefix(b"diff --git ")?;
     let (old, next) = take_name_token(rest)?;
     let rest = trim_ascii_start(next);
-    let (new, _) = take_name_token(rest)?;
-    Some((old, new))
+    let (new, next) = take_name_token(rest)?;
+    trim_ascii_start(next).is_empty().then_some((old, new))
 }
 
 fn take_name_token(bytes: &[u8]) -> Option<(String, &[u8])> {
@@ -2289,6 +2277,42 @@ mod tests {
         let (name, _, stamp) = fetch_name_stamp(b"/dev/null\n");
         assert!(name.is_none());
         assert_eq!(stamp, 0);
+    }
+
+    #[test]
+    fn git_names_with_spaces_are_not_guessed() {
+        let parsed = parse_patch(
+            b"diff --git a/my file b/my file\nold mode 100644\nnew mode 100755\n\
+              diff --git \"a/my file\" b/f\nold mode 100644\nnew mode 100755\n",
+        )
+        .unwrap();
+        let names = |i: usize| (parsed.files[i].old_name.as_deref(), parsed.files[i].new_name.as_deref());
+        assert_eq!(names(0), (None, None));
+        assert_eq!(names(1), (Some("a/my file"), Some("b/f")));
+    }
+
+    #[test]
+    fn git_diff_after_header_like_text() {
+        const DIFF: &str = "diff --git a/f b/f\nindex 1..2 100644\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n-a\n+b\n";
+        for text in ["+++ x\n", "Text\n--- one line\nmore\n", "Index: x\n", "diff --git a/g b/g\n"] {
+            let parsed = parse_patch_ex(format!("{text}{DIFF}").as_bytes(), true, ForcedDiff::Unspecified, false).unwrap();
+            assert_eq!(parsed.files.len(), 1, "{text}");
+            assert_eq!(parsed.files[0].old_name.as_deref(), Some("a/f"), "{text}");
+            assert_eq!(parsed.files[0].hunks.len(), 1, "{text}");
+        }
+        // Names alone change nothing.
+        let parsed = parse_patch(b"diff --git a/f b/f\n--- a/f\n+++ b/f\n").unwrap();
+        assert!(parsed.only_garbage);
+    }
+
+    #[test]
+    fn forced_format_is_for_the_first_diff() {
+        let context = "*** f\n--- f\n***************\n*** 1 ****\n! a\n--- 1 ----\n! b\n";
+        let unified = "--- g\n+++ g\n@@ -1 +1 @@\n-a\n+b\n";
+        let parsed =
+            parse_patch_ex(format!("{context}{unified}").as_bytes(), true, ForcedDiff::Context, false).unwrap();
+        let kinds: Vec<_> = parsed.files.iter().map(|file| file.kind).collect();
+        assert_eq!(kinds, [DiffKind::NewContext, DiffKind::Unified]);
     }
 
     #[test]
