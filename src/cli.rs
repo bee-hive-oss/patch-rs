@@ -717,9 +717,12 @@ pub fn parse_with(argv: &[String], proc_env: &ProcessEnv) -> Result<Options, Par
                 if rest.len() == 3 && rest.iter().all(|item| !looks_like_option(item)) {
                     let suffix = rest[0].clone();
                     if opt.verbosity != Verbosity::Silent {
-                        println!(
-                            "warning: the '-b {suffix}' option is obsolete; use '-b -z {suffix}' instead"
-                        );
+                        print_stdout(&format!(
+                            "warning: the '-b {suffix}' option is obsolete; use '-b -z {suffix}' instead\n"
+                        ))
+                        .map_err(|err| {
+                            ParseStop::Trouble(pfatal_message(&program, "write error", &err))
+                        })?;
                     }
                     opt.backup = true;
                     require_backup_piece(&opt.program, "suffix", &suffix)?;
@@ -1077,15 +1080,25 @@ pub(crate) fn io_error_text(err: &io::Error) -> String {
     text
 }
 
+/// `print!` panics when standard output is full or closed.
+fn print_stdout(text: &str) -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    out.write_all(text.as_bytes())?;
+    out.flush()
+}
+
 pub fn report(stop: ParseStop) -> ! {
     match stop {
-        ParseStop::Early(EarlyExit::Help) => {
+        ParseStop::Early(early) => {
             let program = env::args().next().unwrap_or_else(|| "patch".to_string());
-            print!("{}", help_text(&program));
-            exit(0);
-        }
-        ParseStop::Early(EarlyExit::Version) => {
-            print!("{}", version_text());
+            let text = match early {
+                EarlyExit::Help => help_text(&program),
+                EarlyExit::Version => version_text().to_string(),
+            };
+            if let Err(err) = print_stdout(&text) {
+                let _ = writeln!(io::stderr(), "{program}: write error: {}", io_error_text(&err));
+                exit(EXIT_TROUBLE);
+            }
             exit(0);
         }
         ParseStop::Trouble(text) | ParseStop::Usage(text) => {

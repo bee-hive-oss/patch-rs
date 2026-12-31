@@ -265,6 +265,10 @@ impl<'a> Engine<'a> {
             if let Some(from) = &self.opt.original
                 && let Some(to) = &self.opt.output
             {
+                let info = self.load_input(from, S_IFREG)?;
+                if info.refused {
+                    return Ok(EXIT_FAILURE);
+                }
                 if self.opt.verbosity != Verbosity::Silent {
                     let verb = if self.opt.dry_run {
                         "checking"
@@ -277,13 +281,12 @@ impl<'a> Engine<'a> {
                         self.opt.quote(from)
                     ));
                 }
-                // `-o -` still copies to stdout under --dry-run. A named -o
-                // file is left untouched.
-                let data = fs::read(from).unwrap_or_default();
+                // GNU copies under --dry-run too. The -o file is already
+                // open, and so empty, at this point.
                 if to == "-" {
-                    self.write_patched_stdout(&data);
-                } else if !self.opt.dry_run {
-                    self.write_output_bytes(Path::new(to), &data, None)?;
+                    self.write_patched_stdout(&info.data)?;
+                } else {
+                    self.write_output_bytes(Path::new(to), &info.data, None)?;
                 }
             }
             return Ok(0);
@@ -385,7 +388,7 @@ impl<'a> Engine<'a> {
             return Err(error.clone());
         }
         if file.kind == DiffKind::Ed {
-            self.apply_ed(file, &pick, &outname, &info)?;
+            self.apply_ed(file, &pick, &outname, &info, reverse)?;
             self.seen_file = true;
             return Ok(());
         }
@@ -1463,8 +1466,7 @@ impl Engine<'_> {
         if self.opt.output.as_deref() == Some("-") {
             // GNU dups stdout for the file and points stdout at stderr, so
             // the patched bytes stay on the original stdout, dry-run included.
-            self.write_patched_stdout(&applied.output);
-            return Ok(());
+            return self.write_patched_stdout(&applied.output);
         }
         if self.opt.output.is_some() {
             if let Some(out) = self.outfile.as_mut() {
@@ -1971,6 +1973,7 @@ impl Engine<'_> {
         pick: &Pick,
         outname: &Option<String>,
         info: &InputInfo,
+        reverse: bool,
     ) -> Result<(), String> {
         if pick.skip || self.opt.dry_run {
             return Ok(());
@@ -2023,26 +2026,27 @@ impl Engine<'_> {
             let _ = fs::remove_file(&out_path);
             return Err("ed FAILED".to_string());
         }
-        let data = fs::read(&out_path).unwrap_or_default();
+        let data = fs::read(&out_path);
         let _ = fs::remove_file(&out_path);
-        if self.opt.output.as_deref() == Some("-") {
-            self.write_patched_stdout(&data);
-            return Ok(());
-        }
-        if self.opt.output.is_some() {
-            if let Some(out) = self.outfile.as_mut() {
-                out.write_all(&data)
-                    .map_err(|err| format!("write error : {}", cli::io_error_text(&err)))?;
-            }
-            return Ok(());
-        }
-        if let Some(name) = outname {
-            let mode = if info.exists { Some(info.mode) } else { None };
-            self.reject_newline_name(Path::new(name))?;
-            self.place(Path::new(name), &data, mode)
-                .map_err(|err| format!("write error : {}", cli::io_error_text(&err)))?;
-        }
-        Ok(())
+        let output = data.map_err(|err| {
+            format!(
+                "Can't open file {} : {}",
+                self.opt.quote(&out_path.display().to_string()),
+                cli::io_error_text(&err)
+            )
+        })?;
+        // The whole script counts as one hunk that applied.
+        let applied = Applied {
+            output,
+            failed: 0,
+            hunk_count: 1,
+            skip: false,
+            reverse,
+            reject: Vec::new(),
+            mismatch: false,
+            conflict: false,
+        };
+        self.finish_output(file, pick, outname, info, &applied)
     }
 
     fn place(&mut self, path: &Path, data: &[u8], mode: Option<u32>) -> Result<(), io::Error> {
@@ -2214,14 +2218,15 @@ impl Engine<'_> {
     }
 
     /// Patched file bytes for `-o -`, on the original standard output.
-    fn write_patched_stdout(&mut self, bytes: &[u8]) {
+    fn write_patched_stdout(&mut self, bytes: &[u8]) -> Result<(), String> {
         if let Some(buf) = self.patched_capture.as_mut() {
             buf.extend_from_slice(bytes);
-            return;
+            return Ok(());
         }
         let mut out = io::stdout().lock();
-        let _ = out.write_all(bytes);
-        let _ = out.flush();
+        out.write_all(bytes)
+            .and_then(|()| out.flush())
+            .map_err(|err| format!("write error : {}", cli::io_error_text(&err)))
     }
 
     fn fatal_print(&self, message: &str) {
@@ -3378,6 +3383,53 @@ Hunk #1 FAILED at 1.
         assert_eq!(status, 0, "{output}");
         assert_eq!(fs::read_to_string(&record).unwrap(), "-s\n");
         assert_eq!(fs::read(root.join("f")).unwrap(), b"b\n");
+    }
+
+    #[test]
+    fn ed_result_is_written_like_any_other_patch() {
+        let _lock = cwd_lock().lock().unwrap_or_else(|err| err.into_inner());
+        let root = std::env::temp_dir().join(format!("patch-rs-ed-out-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let _tmp = TmpGuard(root.clone());
+        let original = std::env::current_dir().unwrap();
+        let _cwd = CwdGuard(original);
+        std::env::set_current_dir(&root).unwrap();
+
+        fs::write("f", "a\nb\n").unwrap();
+        let patch = root.join("e.diff");
+        fs::write(&patch, "2c\nc\n.\n").unwrap();
+        let (status, output) = apply_in_dir(&patch, &["-e", "-b", "f"]);
+        assert_eq!(status, 0, "{output}");
+        assert_eq!(fs::read("f").unwrap(), b"a\nc\n");
+        assert_eq!(fs::read("f.orig").unwrap(), b"a\nb\n");
+
+        fs::write(&patch, "1,2d\n").unwrap();
+        let (status, output) = apply_in_dir(&patch, &["-e", "-E", "f"]);
+        assert_eq!(status, 0, "{output}");
+        assert!(!Path::new("f").exists());
+    }
+
+    #[test]
+    fn empty_patch_does_not_copy_an_unreadable_file() {
+        let _lock = cwd_lock().lock().unwrap_or_else(|err| err.into_inner());
+        let root = std::env::temp_dir().join(format!("patch-rs-empty-o-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("dir")).unwrap();
+        let _tmp = TmpGuard(root.clone());
+        let original = std::env::current_dir().unwrap();
+        let _cwd = CwdGuard(original);
+        std::env::set_current_dir(&root).unwrap();
+
+        fs::write("empty", "").unwrap();
+        let (status, output) = apply_in_dir(Path::new("empty"), &["-o", "out", "dir"]);
+        assert_eq!(output, "File dir is not a regular file -- refusing to patch\n");
+        assert_eq!(status, 1);
+
+        fs::write("f", "a\n").unwrap();
+        let (status, output) = apply_in_dir(Path::new("empty"), &["--dry-run", "-o", "out", "f"]);
+        assert_eq!(status, 0, "{output}");
+        assert_eq!(fs::read("out").unwrap(), b"a\n");
     }
 
     #[test]
