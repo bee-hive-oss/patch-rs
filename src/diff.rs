@@ -2100,11 +2100,19 @@ fn fetch_mode(bytes: &[u8]) -> u32 {
     if n == 6 { mode } else { 0 }
 }
 
-/// Fetch a file name the way GNU `fetchname` does.
-/// `/dev/null` yields no name and an epoch timestamp.
+/// Fetch the file name of an `Index:` line the way GNU `fetchname` does when
+/// it is not asked for a time: the name is the rest of the line, blanks included.
+/// A name with a tab is not used.
 fn fetch_name(bytes: &[u8]) -> (Option<String>, String) {
-    let (name, timestr, _stamp) = fetch_name_stamp(bytes);
-    (name, timestr)
+    let bytes = trim_ascii_start(bytes);
+    if bytes.first() == Some(&b'"') {
+        let (name, timestr, _stamp) = fetch_name_stamp(bytes);
+        return (name, timestr);
+    }
+    let name = String::from_utf8_lossy(trim_newline(bytes)).into_owned();
+    let usable = !name.is_empty() && name != "/dev/null" && !name.contains('\t');
+    let name = usable.then_some(name);
+    (name, String::new())
 }
 
 fn fetch_name_stamp(bytes: &[u8]) -> (Option<String>, String, i64) {
@@ -2316,6 +2324,16 @@ pub fn name_is_safe(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_index_line_name_may_hold_blanks() {
+        let patch = b"Index: my file\n=====\n@@ -1 +1 @@\n-a\n+b\n";
+        let name = parse_patch(patch).unwrap().files[0].index_name.clone();
+        assert_eq!(name.as_deref(), Some("my file"));
+        assert_eq!(fetch_name(b"\n").0, None);
+        assert_eq!(fetch_name(b" /dev/null\n").0, None);
+        assert_eq!(fetch_name(b" f\tx\n").0, None);
+    }
 
     #[test]
     fn strip_matches_gnu_components() {
