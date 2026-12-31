@@ -1,0 +1,69 @@
+name: Screen
+
+# One shared screening workflow for every mirrored public repo. It runs only for pull requests
+# whose head is a fork, on GitHub-hosted runners, with a read-only token and without any secret. It builds
+# the repo's own Containerfile and runs the declared [tests] command inside it with no network,
+# as a non-root user, with the checkout mounted read-only. It is a pre-filter only: it never posts
+# a Forgejo status, never counts as a Honeypot pass and never merges anything.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: screen-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  screen:
+    if: github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - name: Check out the pull request head
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      - name: Read the declared test command
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$HEAD_SHA"
+          if [ ! -f Containerfile ]; then
+            echo "screen: this repo has no Containerfile at its root; the screen cannot run and fails" >&2
+            exit 1
+          fi
+          python3 - <<'PY' >> "$GITHUB_ENV"
+          import os, re, sys, tomllib
+          cmd = "./check.sh"
+          if os.path.exists("repo-index.toml"):
+              with open("repo-index.toml", "rb") as f:
+                  idx = tomllib.load(f)
+              tests = idx.get("tests") or {}
+              if not isinstance(tests, dict):
+                  sys.exit("repo-index.toml [tests] must be a table")
+              cmd = tests.get("command", "./check.sh")
+          if not isinstance(cmd, str) or not re.fullmatch(r"\./check\.sh(?: --[a-z][a-z0-9-]*)*", cmd):
+              sys.exit("repo-index.toml [tests] command must be ./check.sh with plain --flags")
+          print(f"CHECK_CMD={cmd}")
+          PY
+
+      - name: Build the check image from Containerfile
+        run: |
+          set -euo pipefail
+          docker build -t port-screen -f Containerfile .
+
+      - name: Run the declared test command
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$HEAD_SHA"
+          echo "screen test command: $CHECK_CMD on $HEAD_SHA"
+          # Not root, no network, checkout read-only: the same rights as the public CI run.
+          docker run --rm --network=none --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$PWD:/work:ro" -w /work port-screen \
+            sh -c 'rm -rf /tmp/src && cp -a /work /tmp/src && cd /tmp/src && PATH=/usr/local/cargo/bin:$PATH CARGO_HOME=/tmp/cargo-home exec '"$CHECK_CMD"
