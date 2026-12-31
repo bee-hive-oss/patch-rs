@@ -229,7 +229,7 @@ impl<'a> Engine<'a> {
             return Err(format!("patch line {line} contains NUL byte"));
         }
         let need_header = self.opt.original.is_none() && !self.opt.posix;
-        let parsed = diff::parse_patch_ex(
+        let mut parsed = diff::parse_patch_ex(
             &input,
             need_header,
             self.opt.forced_diff,
@@ -237,6 +237,9 @@ impl<'a> Engine<'a> {
         )?;
         if parsed.files.is_empty() {
             return self.no_files(&input);
+        }
+        for file in &mut parsed.files {
+            file.forget_times_of_dropped_names(self.opt.strip);
         }
         for file in &parsed.files {
             if self.was_git && !file.git {
@@ -2870,6 +2873,27 @@ mod tests {
     fn cwd_lock() -> &'static Mutex<()> {
         static LOCK: Mutex<()> = Mutex::new(());
         &LOCK
+    }
+
+    #[test]
+    fn a_name_that_p_drops_has_no_epoch_time() {
+        let _lock = cwd_lock().lock().unwrap_or_else(|err| err.into_inner());
+        let root = std::env::temp_dir().join(format!("patch-rs-dropped-{}", std::process::id()));
+        let _tmp = TmpGuard(root.clone());
+        let _cwd = CwdGuard(std::env::current_dir().unwrap());
+        fs::create_dir_all(&root).unwrap();
+        std::env::set_current_dir(&root).unwrap();
+        let epoch = "1970-01-01 00:00:00 +0000";
+
+        fs::write("f", "a\n").unwrap();
+        fs::write("p", format!("--- old\t{epoch}\n+++ b/f\n@@ -0,0 +1 @@\n+new\n")).unwrap();
+        let (code, out) = apply_in_dir(Path::new("p"), &["-p1", "-f"]);
+        assert_eq!((code, out.as_str()), (0, "patching file f\n"));
+        assert_eq!(fs::read("f").unwrap(), b"new\na\n");
+
+        fs::write("p", format!("--- a/f\n+++ new\t{epoch}\n@@ -1,2 +0,0 @@\n-new\n-a\n")).unwrap();
+        assert_eq!(apply_in_dir(Path::new("p"), &["-p1", "-f"]).0, 0);
+        assert_eq!(fs::read("f").unwrap(), b"");
     }
 
     #[test]

@@ -2282,6 +2282,35 @@ fn parse_c_string(bytes: &[u8]) -> Option<(String, &[u8])> {
     None
 }
 
+impl FilePatch {
+    /// GNU `fetchname` reads no time when `-p` leaves nothing of the name, so
+    /// an epoch time there does not mean that the file is absent.
+    pub fn forget_times_of_dropped_names(&mut self, strip: i64) {
+        for (name, time, stamp, nonexistent) in [
+            (
+                &self.old_name,
+                &mut self.old_timestr,
+                &mut self.old_stamp,
+                &mut self.old_nonexistent,
+            ),
+            (
+                &self.new_name,
+                &mut self.new_timestr,
+                &mut self.new_stamp,
+                &mut self.new_nonexistent,
+            ),
+        ] {
+            if name.as_deref().is_some_and(|name| strip_name(name, strip).is_none()) {
+                time.clear();
+                *stamp = -1;
+                if !self.git {
+                    *nonexistent = (*nonexistent).min(1);
+                }
+            }
+        }
+    }
+}
+
 /// Strip leading path components the way GNU `strip_leading_slashes` does.
 pub fn strip_name(name: &str, strip: i64) -> Option<String> {
     let bytes = name.as_bytes();
