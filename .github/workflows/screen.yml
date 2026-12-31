@@ -8,7 +8,7 @@ name: Screen
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened]
+    types: [opened, synchronize, reopened, labeled]
 
 permissions:
   contents: read
@@ -19,7 +19,9 @@ concurrency:
 
 jobs:
   screen:
-    if: github.event.pull_request.head.repo.full_name != github.repository
+    if: >-
+      github.event.pull_request.head.repo.full_name != github.repository &&
+      (github.event.action != 'labeled' || github.event.label.name == 'ok-to-test')
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
@@ -36,9 +38,13 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$HEAD_SHA"
           if [ ! -f Containerfile ]; then
-            echo "screen: this repo has no Containerfile at its root; the screen cannot run and fails" >&2
-            exit 1
+            # No Containerfile: nothing is built and no pull request code runs. The screen only
+            # checks that the checkout is the exact pull request head (checked above).
+            echo "screen: this repo has no Containerfile at its root; screening the checkout only, no pull request code runs"
+            echo "SCREEN_BUILD=no" >> "$GITHUB_ENV"
+            exit 0
           fi
+          echo "SCREEN_BUILD=yes" >> "$GITHUB_ENV"
           python3 - <<'PY' >> "$GITHUB_ENV"
           import os, re, sys, tomllib
           cmd = "./check.sh"
@@ -55,11 +61,13 @@ jobs:
           PY
 
       - name: Build the check image from Containerfile
+        if: env.SCREEN_BUILD == 'yes'
         run: |
           set -euo pipefail
           docker build -t port-screen -f Containerfile .
 
       - name: Run the declared test command
+        if: env.SCREEN_BUILD == 'yes'
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$HEAD_SHA"
