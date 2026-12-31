@@ -940,6 +940,15 @@ fn parse_unified_hunk(lines: &[SrcLine], start: usize) -> Result<(Hunk, usize), 
             .ok_or_else(|| malformed(lines, start))?;
     }
 
+    if ptrn_lines == 0 && repl_lines == 0 {
+        // GNU has built the line for the new side when it notices.
+        return Err(format!(
+            "malformed patch at line {}: --- {new_first},{} ----\n",
+            lines[start].num,
+            new_first - 1
+        ));
+    }
+
     let mut body: Vec<(u8, Vec<u8>, bool)> = Vec::new();
     let mut index = start + 1;
     let mut got_old = 0i64;
@@ -976,7 +985,11 @@ fn parse_unified_hunk(lines: &[SrcLine], start: usize) -> Result<(Hunk, usize), 
             let has_text = body
                 .last()
                 .is_some_and(|last| last.1.last() == Some(&b'\n') && last.1.len() > 1);
-            if has_text {
+            // Only the last line of a side can lack its newline.
+            let side_ends = body.last().is_some_and(|(ch, _, on_old)| {
+                (*on_old && got_old == ptrn_lines) || (*ch != b'-' && got_new == repl_lines)
+            });
+            if has_text && side_ends {
                 body.last_mut().unwrap().1.pop();
                 continue;
             }
@@ -1247,11 +1260,12 @@ fn parse_normal_hunk(lines: &[SrcLine], start: usize) -> Result<(Hunk, usize), S
         index += 1;
     }
     if kind == b'c' {
-        if index >= lines.len() || !lines[index].raw.starts_with(b"-") {
-            return Err(format!(
-                "'---' expected at line {} of patch",
-                lines.get(index).map(|line| line.num).unwrap_or(0)
-            ));
+        if index >= lines.len() {
+            let num = lines.last().map(|line| line.num).unwrap_or(0);
+            return Err(format!("unexpected end of file in patch at line {num}"));
+        }
+        if !lines[index].raw.starts_with(b"-") {
+            return Err(format!("'---' expected at line {} of patch", lines[index].num));
         }
         index += 1;
     }
@@ -1329,15 +1343,22 @@ fn parse_context_hunks(lines: &[SrcLine], mut index: usize, old_stamp: i64) -> C
     let mut old_nonexistent = 0u8;
     let mut new_deleted = false;
     let mut saw = false;
+    let mut error = None;
+    let mut hunk_at = usize::MAX;
     let mut prev_prefix = 0i64;
     while index < lines.len() {
         let text = trim_indent(&line_str(&lines[index]));
         if is_star_separator(&text) {
             pending_function = star_function(&text);
             index += 1;
+            if let Err(err) = check_context_start(lines, index) {
+                error = Some(err);
+                break;
+            }
+            hunk_at = index;
             continue;
         }
-        if !looks_like_context_range(text.as_bytes()) {
+        if index != hunk_at {
             break;
         }
         match parse_context_hunk(lines, index, old_stamp, prev_prefix) {
@@ -1369,10 +1390,26 @@ fn parse_context_hunks(lines: &[SrcLine], mut index: usize, old_stamp: i64) -> C
         hunks,
         index,
         new_context,
-        error: None,
+        error,
         old_nonexistent,
         new_deleted,
     }
+}
+
+/// A row of stars starts a hunk. Without this check the rest of a damaged
+/// patch would count as text behind it, and be ignored.
+fn check_context_start(lines: &[SrcLine], index: usize) -> Result<(), String> {
+    let Some(line) = lines.get(index) else {
+        return Err("unexpected end of file in patch".to_string());
+    };
+    let text = trim_indent(&line_str(line));
+    if is_star_separator(&text) {
+        return Err(format!("unexpected end of hunk at line {}", line.num));
+    }
+    if !text.starts_with("*** ") {
+        return Err(malformed(lines, index));
+    }
+    Ok(())
 }
 
 struct BuiltContext {
@@ -1411,6 +1448,9 @@ fn parse_context_hunk(
 
     while index < lines.len() && !is_context_separator(&stripped(&lines[index], indent)) {
         let body = stripped(&lines[index], indent);
+        if body.starts_with(b"********") {
+            return Err(format!("unexpected end of hunk at line {}", lines[index].num));
+        }
         if body.starts_with(b"*") {
             return Err(format!(
                 "unexpected '***' at line {}: {}\n",
@@ -1522,6 +1562,13 @@ fn parse_context_hunk(
             if repl_could_be_missing {
                 repl_missing = true;
                 break;
+            }
+            if !body.starts_with(b"********") {
+                return Err(format!(
+                    "unexpected '***' at line {}: {}\n",
+                    lines[index].num,
+                    line_str(&lines[index])
+                ));
             }
             return Err(format!(
                 "unexpected end of hunk at line {}",
@@ -1952,10 +1999,8 @@ fn ed_command_letter(bytes: &[u8]) -> Option<u8> {
 
 fn looks_normal_body(lines: &[SrcLine], command: usize) -> bool {
     lines
-        .iter()
-        .skip(command + 1)
-        .take(6)
-        .any(|line| line.raw.starts_with(b"< ") || line.raw.starts_with(b"> "))
+        .get(command + 1)
+        .is_some_and(|line| line.raw.starts_with(b"< ") || line.raw.starts_with(b"> "))
 }
 
 fn looks_ed_body(lines: &[SrcLine], command: usize) -> bool {
@@ -2568,6 +2613,60 @@ mod tests {
     fn truncated_unified_header_is_malformed_blank() {
         let input = b"--- a.txt\n+++ a.txt\n@@ -1,3 +1,3 @@\n";
         assert_eq!(parse_error_of(input), "malformed patch at line 3:  \n");
+    }
+
+    #[test]
+    fn damaged_unified_hunks_are_malformed() {
+        let error = |body: &str| {
+            let patch = format!("--- f\n+++ f\n{body}");
+            parse_patch(patch.as_bytes()).unwrap().files[0].parse_error.clone()
+        };
+        // The marker belongs behind the last line of a side.
+        let marker = "\\ No newline at end of file\n";
+        assert_eq!(
+            error(&format!("@@ -1,2 +1 @@\n-a\n{marker}-b\n+x\n")).as_deref(),
+            Some("malformed patch at line 5: \\ No newline at end of file\n")
+        );
+        assert_eq!(error(&format!("@@ -1 +1,2 @@\n-a\n{marker}+x\n+y\n{marker}")), None);
+        // A hunk has at least one line.
+        assert_eq!(
+            error("@@ -3,0 +3,0 @@\n@@ -4 +4 @@\n-d\n+x\n").as_deref(),
+            Some("malformed patch at line 3: --- 4,3 ----\n")
+        );
+    }
+
+    #[test]
+    fn stars_must_start_a_context_hunk() {
+        let error = |rest: &str| {
+            let hunk = "***************\n*** 1 ****\n! a\n--- 1 ----\n! x\n";
+            let patch = format!("*** f\n--- f\n{hunk}{rest}");
+            let parsed = parse_patch(patch.as_bytes()).unwrap();
+            assert_eq!(parsed.files[0].hunks.len(), 1);
+            parsed.files[0].parse_error.clone()
+        };
+        let second = "*** 3 ****\n! c\n--- 3 ----\n! y\n";
+        let stars = "***************\n";
+        assert_eq!(error("text\n"), None);
+        assert_eq!(
+            error(&format!("{stars}text\n{second}")).as_deref(),
+            Some("malformed patch at line 9: text\n")
+        );
+        assert_eq!(
+            error(&format!("{stars}{stars}{second}")).as_deref(),
+            Some("unexpected end of hunk at line 9")
+        );
+        assert_eq!(error(stars).as_deref(), Some("unexpected end of file in patch"));
+    }
+
+    #[test]
+    fn normal_command_needs_a_line_behind_it() {
+        let parsed = parse_patch(b"10a11\n1c1\n< a\n---\n> y\n").unwrap();
+        assert_eq!(parsed.files[0].hunks.len(), 1);
+        assert_eq!(parsed.files[0].hunks[0].old_first, 1);
+        assert_eq!(
+            parse_patch(b"1c1\n< a\n").unwrap().files[0].parse_error.as_deref(),
+            Some("unexpected end of file in patch at line 2")
+        );
     }
 
     /// GNU 2.8.1: a normal change that never reaches `> ` names that line.
