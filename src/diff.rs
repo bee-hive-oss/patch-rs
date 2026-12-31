@@ -146,6 +146,8 @@ pub struct FilePatch {
     pub parse_error: Option<String>,
     /// Drop a trailing CR from hunk lines. Cleared by `--binary`.
     pub strip_trailing_cr: bool,
+    /// Columns that were in front of every line of the hunks.
+    pub indent: i64,
     /// First word after `Prereq:`, the way GNU stores `revision`.
     pub prereq: Option<String>,
     /// How many `Prereq:` lines had more than one word.
@@ -483,7 +485,8 @@ fn parse_one(
             // `3d2` is a normal command, not an ed command letter. A later
             // lone `.` must not select ed (GNU `first_ed_command_letter`).
             // Real ed commands are recognized below.
-            if looks_normal_body(lines, index) {
+            let body = lines[index..(index + 7).min(lines.len())].to_vec();
+            if looks_normal_body(&unindent(body, line_indent(&line.raw).0), 0) {
                 strip_cr = line_has_cr(line);
                 kind = Some(DiffKind::Normal);
                 break;
@@ -511,6 +514,8 @@ fn parse_one(
         }
     }
 
+    // A git diff can end without a hunk. The line behind it is not part of it.
+    let has_hunk = kind.is_some() || ed_at.is_some();
     if kind.is_none() {
         if let Some(at) = ed_at.filter(|_| !matches!(forced, ForcedDiff::Unspecified)) {
             // `intuit_diff_type` returns ED_DIFF at EOF when an ed command was
@@ -530,6 +535,20 @@ fn parse_one(
     let hunk_at = index;
     let report_line = lines.get(hunk_at).or(lines.last()).map(|line| line.num).unwrap_or(1);
     let leading = join_lines(&lines[start..hunk_at.min(lines.len())]);
+    // GNU takes the indent of the hunk header off every line that follows.
+    // shortcut: this copies all lines per diff, CRs included; share the copy if
+    // indented patches with thousands of files become slow.
+    let indent = lines.get(hunk_at).filter(|_| has_hunk).map_or(0, |line| line_indent(&line.raw).0);
+    let says_strip_cr = strip_cr && !binary;
+    let unindented;
+    let lines = if indent > 0 {
+        let source = if says_strip_cr { strip_trailing_crs(lines) } else { lines.to_vec() };
+        unindented = unindent(source, indent);
+        strip_cr = false;
+        &unindented[..]
+    } else {
+        lines
+    };
     let mut parse_error = None;
     if binary {
         strip_cr = false;
@@ -648,10 +667,11 @@ fn parse_one(
         ed_script,
         leading,
         report_line,
-        strip_cr,
+        says_strip_cr,
     );
     file.parse_error = parse_error;
     file.prereq = prereq;
+    file.indent = indent;
     file.prereq_multi = prereq_multi;
     Ok((Some(file), index))
 }
@@ -701,6 +721,7 @@ fn finish(
         report_line,
         parse_error: None,
         strip_trailing_cr,
+        indent: 0,
         prereq: None,
         prereq_multi: 0,
     }
@@ -778,6 +799,13 @@ fn strip_trailing_crs(lines: &[SrcLine]) -> Vec<SrcLine> {
             }
         })
         .collect()
+}
+
+fn unindent(mut lines: Vec<SrcLine>, indent: i64) -> Vec<SrcLine> {
+    for line in &mut lines {
+        line.raw = strip_indent_cols(&line.raw, indent).to_vec();
+    }
+    lines
 }
 
 fn push_raw(buf: &mut Vec<u8>, line: &SrcLine) {
@@ -2251,6 +2279,27 @@ mod tests {
         assert_eq!(strip_name("file", -1).as_deref(), Some("file"));
         assert_eq!(strip_name("file", 1), None);
         assert_eq!(strip_name("a/file", 0).as_deref(), Some("a/file"));
+    }
+
+    #[test]
+    fn indented_diffs() {
+        const DIFF: &str = "--- f\n+++ f\n@@ -1,2 +1,2 @@ x\n-a\n+b\n  c\n";
+        let plain = parse_patch(DIFF.as_bytes()).unwrap().files.remove(0);
+        assert_eq!(plain.indent, 0);
+        for (prefix, end, indent) in [("  ", "\n", 2), ("\t", "\n", 8), ("X", "\n", 1), (" ", "\r\n", 1)] {
+            let text: String = DIFF.lines().map(|line| format!("{prefix}{line}{end}")).collect();
+            let file = parse_patch(text.as_bytes()).unwrap().files.remove(0);
+            assert_eq!(file.indent, indent, "{text}");
+            assert_eq!(file.strip_trailing_cr, end == "\r\n", "{text}");
+            assert_eq!(file.hunks, plain.hunks, "{text}");
+        }
+        let normal = parse_patch(b"  1c1\n  < a\n  ---\n  > b\n").unwrap().files.remove(0);
+        assert_eq!((normal.kind, normal.hunks.len()), (DiffKind::Normal, 1));
+        assert_eq!(normal.hunks[0].text(1), b"a\n");
+        // The indent of the next diff says nothing about a diff without hunks.
+        let git = b"diff --git a/f b/f\nold mode 100644\nnew mode 100755\n  diff --git a/g b/g\n  --- a/g\n  +++ b/g\n  @@ -1 +1 @@\n  -a\n  +b\n";
+        let indents: Vec<_> = parse_patch(git).unwrap().files.iter().map(|file| file.indent).collect();
+        assert_eq!(indents, [0, 2]);
     }
 
     #[test]

@@ -314,8 +314,9 @@ impl<'a> Engine<'a> {
         let patch_type = patch_file_type(file);
         let mut reverse = self.opt.reverse;
         let mut pick = self.select_name(file, &names, patch_type, &mut reverse);
-        if self.opt.verbosity == Verbosity::Verbose {
-            self.say_kind(file.kind);
+        // GNU prints no more about a diff that it has skipped by now.
+        if self.opt.verbosity != Verbosity::Silent && !pick.skip {
+            self.describe_patch(file);
         }
         if pick.skip {
             // Already explained.
@@ -372,9 +373,6 @@ impl<'a> Engine<'a> {
         if self.read_only_blocked(&pick, &info) {
             pick.skip = true;
             self.somefailed = true;
-        }
-        if file.strip_trailing_cr && self.opt.verbosity != Verbosity::Silent {
-            self.say("(Stripping trailing CRs from patch; use --binary to disable.)\n");
         }
         // GNU checks `Prereq:` in `scan_input`, after the read-only test and
         // before "patching file". Ed scripts never reach `scan_input`.
@@ -458,6 +456,19 @@ impl<'a> Engine<'a> {
                 self.say("Skipping patch.\n");
                 return None;
             }
+        }
+    }
+
+    fn describe_patch(&mut self, file: &FilePatch) {
+        if self.opt.verbosity == Verbosity::Verbose {
+            self.say_kind(file.kind);
+        }
+        if file.indent > 0 {
+            let plural = if file.indent == 1 { "" } else { "s" };
+            self.say(&format!("(Patch is indented {} space{plural}.)\n", file.indent));
+        }
+        if file.strip_trailing_cr {
+            self.say("(Stripping trailing CRs from patch; use --binary to disable.)\n");
         }
     }
 
@@ -3552,6 +3563,39 @@ q
                 assert_eq!(output, "", "{flag} {name}: {output}");
             }
         }
+    }
+
+    #[test]
+    fn hints_about_the_patch_come_first() {
+        let _lock = cwd_lock().lock().unwrap_or_else(|err| err.into_inner());
+        let root = std::env::temp_dir().join(format!("patch-rs-hints-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let _tmp = TmpGuard(root.clone());
+        let original = std::env::current_dir().unwrap();
+        let _cwd = CwdGuard(original);
+        std::env::set_current_dir(&root).unwrap();
+
+        let patch = root.join("d.diff");
+        fs::write(&patch, "  --- f\r\n  +++ f\r\n  @@ -1 +1 @@\r\n  -a\r\n  +b\r\n").unwrap();
+        let (status, output) = apply_in_dir(&patch, &["-p0"]);
+        assert_eq!(status, 1);
+        let hints = "(Patch is indented 2 spaces.)\n\
+                     (Stripping trailing CRs from patch; use --binary to disable.)\n";
+        let missing = format!("{hints}can't find file to patch at input line 3\n");
+        assert!(output.starts_with(&missing), "{output}");
+
+        fs::write("f", "a\n").unwrap();
+        let (status, output) = apply_in_dir(&patch, &["-p0"]);
+        assert_eq!(status, 0, "{output}");
+        assert_eq!(output, format!("{hints}patching file f\n"));
+        assert_eq!(fs::read("f").unwrap(), b"b\n");
+
+        // Skipped before the format is of any interest.
+        fs::write(&patch, "--- f\n+++ /dev/null\n@@ -1 +0,0 @@\n-a\n").unwrap();
+        fs::remove_file("f").unwrap();
+        let (_, output) = apply_in_dir(&patch, &["-p0", "-N", "--verbose"]);
+        assert!(!output.contains("ooks like"), "{output}");
     }
 
     /// Ticket #103. `Prereq:` is checked before "patching file".
