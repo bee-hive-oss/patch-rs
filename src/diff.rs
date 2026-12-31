@@ -186,13 +186,15 @@ pub fn parse_patch_ex(
             trailing_garbage: false,
         });
     }
+    // One copy for the whole patch. A copy per file is quadratic.
+    let stripped = std::cell::OnceCell::new();
     let mut files = Vec::new();
     let mut index = 0usize;
     while index < lines.len() {
         if lines[index..].iter().all(|line| line.raw.is_empty()) {
             break;
         }
-        let (file, next) = parse_one(&lines, index, need_header, forced, binary)?;
+        let (file, next) = parse_one(&lines, &stripped, index, need_header, forced, binary)?;
         if file.is_none() && files.is_empty() {
             return Ok(Parsed {
                 files,
@@ -276,6 +278,7 @@ fn force_accepts(forced: ForcedDiff, kind: DiffKind) -> bool {
 
 fn parse_one(
     lines: &[SrcLine],
+    stripped: &std::cell::OnceCell<Vec<SrcLine>>,
     start: usize,
     mut need_header: bool,
     forced: ForcedDiff,
@@ -550,10 +553,8 @@ fn parse_one(
     }
     // Hunk text is re-read with CRs removed. The scan above kept them, which
     // is how GNU decides whether to strip in the first place.
-    let stripped;
     let src: &[SrcLine] = if strip_cr {
-        stripped = strip_trailing_crs(lines);
-        &stripped
+        stripped.get_or_init(|| strip_trailing_crs(lines))
     } else {
         lines
     };
