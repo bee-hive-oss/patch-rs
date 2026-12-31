@@ -107,6 +107,16 @@ fn shell_quote(text: &str, always: bool) -> String {
     if safe && !always {
         return text.to_string();
     }
+    // gnulib writes "it's" when double quotes need no escape inside.
+    let plain = |(i, ch): (usize, char)| match ch {
+        '\'' | ' ' => true,
+        '#' | '~' => i == 0,
+        '{' | '}' => false,
+        _ => shell_safe(text, i, ch),
+    };
+    if text.contains('\'') && text.chars().enumerate().all(plain) {
+        return format!("\"{text}\"");
+    }
     let mut out = String::from("'");
     for ch in text.chars() {
         if ch == '\'' {
@@ -175,7 +185,10 @@ mod tests {
     fn shell_quotes_spaces_and_empty() {
         assert_eq!(quote(QuotingStyle::Shell, "c d"), "'c d'");
         assert_eq!(quote(QuotingStyle::Shell, ""), "''");
-        assert_eq!(quote(QuotingStyle::Shell, "it's"), "'it'\\''s'");
+        assert_eq!(quote(QuotingStyle::Shell, "it's"), "\"it's\"");
+        assert_eq!(quote(QuotingStyle::ShellAlways, "#it's a"), "\"#it's a\"");
+        assert_eq!(quote(QuotingStyle::Shell, "it's#1"), "'it'\\''s#1'");
+        assert_eq!(quote(QuotingStyle::Shell, "it's $5"), "'it'\\''s $5'");
     }
 
     #[test]
