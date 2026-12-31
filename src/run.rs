@@ -1693,6 +1693,13 @@ impl Engine<'_> {
         }
         let bak = self.backup_name(path);
         let dest = Path::new(&bak);
+        if last_has_newline(dest) {
+            return Err(format!(
+                "Can't rename file {} to {} : Invalid byte sequence",
+                self.opt.quote(path),
+                self.opt.quote(&bak)
+            ));
+        }
         if !exists {
             return self.create_empty_backup(dest);
         }
@@ -1773,13 +1780,7 @@ impl Engine<'_> {
     }
 
     fn ensure_backup_dir(&self, dest: &Path) -> Result<(), String> {
-        let Some(parent) = dest.parent() else {
-            return Ok(());
-        };
-        if parent.as_os_str().is_empty() || parent.exists() {
-            return Ok(());
-        }
-        fs::create_dir_all(parent).map_err(|err| {
+        create_parent(dest).map_err(|err| {
             format!(
                 "Can't create file {} : {}",
                 self.opt.quote(&dest.display().to_string()),
@@ -1946,6 +1947,7 @@ impl Engine<'_> {
     }
 
     fn write_reject(&mut self, path: &str, data: &[u8]) -> Result<(), String> {
+        self.reject_newline_name(Path::new(path))?;
         let append = self.reject_created.iter().any(|seen| seen == path);
         let result = if append {
             OpenOptions::new()
@@ -2064,12 +2066,7 @@ impl Engine<'_> {
         data: &[u8],
         mode: Option<u32>,
     ) -> Result<PathBuf, io::Error> {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-            && !parent.exists()
-        {
-            fs::create_dir_all(parent)?;
-        }
+        create_parent(path)?;
         self.tmp_seq += 1;
         let tmp_name = format!(".patch-rs-{}-{}", std::process::id(), self.tmp_seq);
         let tmp = match path.file_name() {
@@ -2239,6 +2236,24 @@ struct LocateCursor<'a> {
     apply_anyway: &'a mut bool,
     skip: &'a mut bool,
     mismatch: &'a mut bool,
+}
+
+/// Create the missing directories above `path`. As in GNU patch, no new name
+/// may hold a newline.
+fn create_parent(path: &Path) -> io::Result<()> {
+    let Some(parent) = path.parent() else {
+        return Ok(());
+    };
+    if parent.as_os_str().is_empty() || parent.exists() {
+        return Ok(());
+    }
+    if parent
+        .ancestors()
+        .any(|dir| last_has_newline(dir) && !dir.exists())
+    {
+        return Err(io::Error::other("Invalid byte sequence"));
+    }
+    fs::create_dir_all(parent)
 }
 
 fn move_into_place(new: &Path, path: &Path) -> io::Result<()> {
@@ -3427,6 +3442,35 @@ Cannot stat file 'a b', skipping backup
         assert_eq!(status, 2, "{output}");
         assert_eq!(fs::read_link("l").unwrap(), Path::new("old"));
         assert_eq!(fs::read_dir(".").unwrap().count(), 2, "only l and p");
+    }
+
+    /// Like GNU patch, never make a new name with a newline: no directory, no
+    /// reject, and no backup. The file itself stays as it was.
+    #[test]
+    fn no_new_name_holds_a_newline() {
+        let _lock = cwd_lock().lock().unwrap_or_else(|err| err.into_inner());
+        let root = std::env::temp_dir().join(format!("patch-rs-newline-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let _tmp = TmpGuard(root.clone());
+        let _cwd = CwdGuard(std::env::current_dir().unwrap());
+        std::env::set_current_dir(&root).unwrap();
+
+        fs::write("a\nb", "a\n").unwrap();
+        let new_dir = "--- /dev/null\n+++ \"d\\nx/f\"\n@@ -0,0 +1 @@\n+a\n";
+        let reject = "--- \"a\\nb\"\n+++ \"a\\nb\"\n@@ -1 +1 @@\n-z\n+y\n";
+        let backup = "--- \"a\\nb\"\n+++ \"a\\nb\"\n@@ -1 +1 @@\n-a\n+b\n";
+        for (text, args) in [
+            (new_dir, &["-p0"][..]),
+            (reject, &["-p0"]),
+            (backup, &["-p0", "-b"]),
+        ] {
+            fs::write("p", text).unwrap();
+            let (status, output) = apply_in_dir(Path::new("p"), args);
+            assert_eq!(status, 2, "{output}");
+            assert_eq!(fs::read("a\nb").unwrap(), b"a\n");
+            assert_eq!(fs::read_dir(".").unwrap().count(), 2, "{output}");
+        }
     }
 
     /// Ticket #102. `-u`/`-c`/`-n`/`-e` reject another plain format. An ed
