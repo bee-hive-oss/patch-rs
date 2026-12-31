@@ -9,28 +9,53 @@ name: Screen
 on:
   pull_request:
     types: [opened, synchronize, reopened, labeled]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Pull request number to screen
+        required: true
+        type: string
+      head_sha:
+        description: Exact pull request head commit to screen
+        required: true
+        type: string
+
+run-name: >-
+  ${{ github.event_name == 'workflow_dispatch'
+      && format('Screen dispatch PR {0} head {1}', inputs.pr_number, inputs.head_sha)
+      || github.event.pull_request.title }}
 
 permissions:
   contents: read
 
 concurrency:
-  group: screen-${{ github.event.pull_request.number }}
+  group: screen-${{ github.event_name == 'workflow_dispatch' && inputs.pr_number || github.event.pull_request.number }}
   cancel-in-progress: false
 
 jobs:
   screen:
     if: >-
-      github.event.pull_request.head.repo.full_name != github.repository &&
-      (github.event.action != 'labeled' || github.event.label.name == 'ok-to-test')
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.pull_request.head.repo.full_name != github.repository &&
+       (github.event.action != 'labeled' || github.event.label.name == 'ok-to-test'))
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
-      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      HEAD_SHA: ${{ github.event_name == 'workflow_dispatch' && inputs.head_sha || github.event.pull_request.head.sha }}
     steps:
+      - name: Check the dispatched inputs
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          PR_NUMBER: ${{ inputs.pr_number }}
+        run: |
+          set -euo pipefail
+          [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "screen: head_sha must be a full 40 character commit sha" >&2; exit 1; }
+          [[ "$PR_NUMBER" =~ ^[0-9]+$ ]] || { echo "screen: pr_number must be a number" >&2; exit 1; }
+
       - name: Check out the pull request head
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.head_sha || github.event.pull_request.head.sha }}
           persist-credentials: false
 
       - name: Read the declared test command
