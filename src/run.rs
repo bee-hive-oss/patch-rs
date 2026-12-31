@@ -1535,7 +1535,6 @@ impl Engine<'_> {
             return Ok(());
         }
         let mode = output_mode(file, info, applied);
-        let previous = file_ids(out, self.opt.follow_symlinks);
         // A git diff that edits an existing file keeps the old bytes readable
         // until a later patch in the series needs this output inode.
         let delay = file.git && says(file, applied.reverse) != 2 && self.opt.output.is_none();
@@ -1549,17 +1548,7 @@ impl Engine<'_> {
                 mtime,
             });
         } else {
-            if backup {
-                self.create_backup(out, previous.is_some(), false)?;
-            }
-            self.reject_newline_name(Path::new(out))?;
-            self.place(Path::new(out), &applied.output, mode)
-                .map_err(|err| format!("write error : {}", cli::io_error_text(&err)))?;
-            if let Some((sec, nsec)) = mtime {
-                set_mtime(Path::new(out), sec, nsec)
-                    .map_err(|err| format!("write error : {}", cli::io_error_text(&err)))?;
-            }
-            self.note_replaced(out, previous);
+            self.replace_file(out, &applied.output, mode, backup, mtime)?;
         }
         if file.rename
             && let Some(src) = &pick.name
@@ -1589,19 +1578,35 @@ impl Engine<'_> {
     fn flush_queued_outputs(&mut self) -> Result<(), String> {
         let pending = std::mem::take(&mut self.pending_outputs);
         for item in pending {
-            let previous = file_ids(&item.path, self.opt.follow_symlinks);
-            if item.backup {
-                self.create_backup(&item.path, previous.is_some(), false)?;
-            }
-            self.reject_newline_name(Path::new(&item.path))?;
-            self.place(Path::new(&item.path), &item.bytes, item.mode)
-                .map_err(|err| format!("write error : {}", cli::io_error_text(&err)))?;
-            if let Some((sec, nsec)) = item.mtime {
-                set_mtime(Path::new(&item.path), sec, nsec)
-                    .map_err(|err| format!("write error : {}", cli::io_error_text(&err)))?;
-            }
-            self.note_replaced(&item.path, previous);
+            self.replace_file(&item.path, &item.bytes, item.mode, item.backup, item.mtime)?;
         }
+        Ok(())
+    }
+
+    /// Replace `out`, or create it. The new file is complete before the old
+    /// one moves to its backup, so a full disk does not take `out` away.
+    fn replace_file(
+        &mut self,
+        out: &str,
+        data: &[u8],
+        mode: Option<u32>,
+        backup: bool,
+        mtime: Option<(i64, u32)>,
+    ) -> Result<(), String> {
+        let path = Path::new(out);
+        let write_error = |err: io::Error| format!("write error : {}", cli::io_error_text(&err));
+        let previous = file_ids(out, self.opt.follow_symlinks);
+        self.reject_newline_name(path)?;
+        let new = self.write_beside(path, data, mode).map_err(write_error)?;
+        if backup && let Err(err) = self.create_backup(out, previous.is_some(), false) {
+            let _ = fs::remove_file(&new);
+            return Err(err);
+        }
+        move_into_place(&new, path).map_err(write_error)?;
+        if let Some((sec, nsec)) = mtime {
+            set_mtime(path, sec, nsec).map_err(write_error)?;
+        }
+        self.note_replaced(out, previous);
         Ok(())
     }
 
@@ -2046,9 +2051,19 @@ impl Engine<'_> {
     }
 
     fn place(&mut self, path: &Path, data: &[u8], mode: Option<u32>) -> Result<(), io::Error> {
-        if mode.is_some_and(|bits| bits & S_IFMT == S_IFLNK) {
-            return self.place_symlink(path, data);
-        }
+        let new = self.write_beside(path, data, mode)?;
+        move_into_place(&new, path)
+    }
+
+    /// Write what `path` shall hold to a new file next to it. A git
+    /// mode-120000 result becomes a real symlink. The link text is the hunk
+    /// output, including a missing trailing newline.
+    fn write_beside(
+        &mut self,
+        path: &Path,
+        data: &[u8],
+        mode: Option<u32>,
+    ) -> Result<PathBuf, io::Error> {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
             && !parent.exists()
@@ -2061,6 +2076,10 @@ impl Engine<'_> {
             Some(_) => path.with_file_name(tmp_name),
             None => PathBuf::from(tmp_name),
         };
+        if mode.is_some_and(|bits| bits & S_IFMT == S_IFLNK) {
+            std::os::unix::fs::symlink(std::ffi::OsStr::from_bytes(data), &tmp)?;
+            return Ok(tmp);
+        }
         let write_result = (|| -> io::Result<()> {
             let mut file = OpenOptions::new()
                 .write(true)
@@ -2077,34 +2096,7 @@ impl Engine<'_> {
             let _ = fs::remove_file(&tmp);
             return Err(err);
         }
-        if let Err(err) = fs::rename(&tmp, path) {
-            let _ = fs::remove_file(&tmp);
-            return Err(err);
-        }
-        Ok(())
-    }
-
-    /// Write a git mode-120000 result as a real symlink. The link text is the
-    /// hunk output, including a missing trailing newline.
-    fn place_symlink(&mut self, path: &Path, data: &[u8]) -> Result<(), io::Error> {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-            && !parent.exists()
-        {
-            fs::create_dir_all(parent)?;
-        }
-        self.tmp_seq += 1;
-        let tmp_name = format!(".patch-rs-{}-{}", std::process::id(), self.tmp_seq);
-        let tmp = match path.file_name() {
-            Some(_) => path.with_file_name(tmp_name),
-            None => PathBuf::from(tmp_name),
-        };
-        std::os::unix::fs::symlink(std::ffi::OsStr::from_bytes(data), &tmp)?;
-        if let Err(err) = fs::rename(&tmp, path) {
-            let _ = fs::remove_file(&tmp);
-            return Err(err);
-        }
-        Ok(())
+        Ok(tmp)
     }
 
     fn write_output_bytes(
@@ -2247,6 +2239,12 @@ struct LocateCursor<'a> {
     apply_anyway: &'a mut bool,
     skip: &'a mut bool,
     mismatch: &'a mut bool,
+}
+
+fn move_into_place(new: &Path, path: &Path) -> io::Result<()> {
+    fs::rename(new, path).inspect_err(|_| {
+        let _ = fs::remove_file(new);
+    })
 }
 
 fn reject_style(opt: &Options, kind: DiffKind) -> RejectStyle {
@@ -3404,6 +3402,31 @@ Cannot stat file 'a b', skipping backup
 1 out of 1 hunk FAILED -- saving rejects to file 'a b.rej'
 "
         );
+    }
+
+    /// The new link cannot be made, because its target is too long. A full
+    /// disk fails at the same step. The old link must not be gone then.
+    #[test]
+    fn a_failed_write_leaves_the_old_file_in_place() {
+        let _lock = cwd_lock().lock().unwrap_or_else(|err| err.into_inner());
+        let root = std::env::temp_dir().join(format!("patch-rs-failed-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let _tmp = TmpGuard(root.clone());
+        let _cwd = CwdGuard(std::env::current_dir().unwrap());
+        std::env::set_current_dir(&root).unwrap();
+
+        std::os::unix::fs::symlink("old", "l").unwrap();
+        let long = "x".repeat(5000);
+        let none = "\\ No newline at end of file\n";
+        let patch = format!(
+            "diff --git a/l b/l\nindex 1..2 120000\n--- a/l\n+++ b/l\n@@ -1 +1 @@\n-old\n{none}+{long}\n{none}"
+        );
+        fs::write("p", patch).unwrap();
+        let (status, output) = apply_in_dir(Path::new("p"), &["-p1", "-b"]);
+        assert_eq!(status, 2, "{output}");
+        assert_eq!(fs::read_link("l").unwrap(), Path::new("old"));
+        assert_eq!(fs::read_dir(".").unwrap().count(), 2, "only l and p");
     }
 
     /// Ticket #102. `-u`/`-c`/`-n`/`-e` reject another plain format. An ed
