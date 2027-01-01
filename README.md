@@ -4,7 +4,7 @@
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
 [![47/49](https://img.shields.io/badge/official_suite-47%2F49-brightgreen)](SCOREBOARD.md)
 
-Part of [Bee Hive OSS](https://beehive-oss.pages.dev).
+Part of [Bee Hive OSS](https://beehiveoss.org).
 
 patch-rs matches GNU patch 2.8.1 on the official suite at 47/49. GNU patch
 2.8.1 scores 47/49 on that same suite, because upstream marks two tests as
