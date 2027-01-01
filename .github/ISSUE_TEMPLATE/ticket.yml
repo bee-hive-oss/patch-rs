@@ -1,0 +1,55 @@
+name: Ticket
+description: One scoped change, one PR
+body:
+  - type: textarea
+    id: goal
+    attributes:
+      label: Goal
+      description: One concrete outcome this ticket delivers, plus what not to invent. Name the exact existing symbol names or file:line entrypoints it touches, the concrete behavior before and after, and the edge cases. Do not write a vague high-level summary. When wiring a stricter gate into a shared entrypoint, name the existing callers or tests it affects, and check cross-module visibility (`pub(crate)` or `pub`) and strict compiler or lint warnings (`-D warnings`).
+      placeholder: |
+        Change `parse_header` in `src/parser.rs:42` so a header line with no colon returns `Err(ParseError::MissingColon)` instead of panicking. Blank lines and comment lines stay skipped. Do not change the public `parse` signature.
+    validations:
+      required: true
+
+  - type: textarea
+    id: allowed_files
+    attributes:
+      label: Allowed files
+      description: Exact files or globs the PR may touch, one backticked path per line. Include every coupled companion file named by a [[coupled]] rule in repo-index.toml.
+      placeholder: |
+        - src/example.ts
+        - src/example.test.ts
+    validations:
+      required: true
+
+  - type: textarea
+    id: invariants
+    attributes:
+      label: Coupled invariants
+      description: Rules that must stay true across the Allowed files, including every matching [[coupled]] rule from repo-index.toml. Write "None" if none apply. If the change tightens a shared gate, list the affected existing callers and tests, and note any visibility (`pub(crate)` or `pub`) and `-D warnings` constraints that must hold.
+      placeholder: |
+        - Keep existing exported function and type names unchanged.
+        - None
+    validations:
+      required: true
+
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance
+      description: Concrete bulleted checks that show the ticket is done, one check per bullet, each naming the exact target test, script or command that proves it. Include the edge cases from Goal.
+      placeholder: |
+        - `cargo test parse_header_missing_colon` passes: a header line with no colon returns `Err(ParseError::MissingColon)`.
+        - `cargo test parse_skips_blank_and_comment_lines` passes.
+        - `sh tests/test-parser.sh` exits 0.
+    validations:
+      required: true
+
+  - type: textarea
+    id: needs
+    attributes:
+      label: Needs
+      description: 'Issue or PR numbers that must merge first, or "None". Always start the line with `Needs:`, for example `Needs: #12, #15` or `Needs: None`, so the pickup parser detects dependencies.'
+      placeholder: "Needs: None"
+    validations:
+      required: true
