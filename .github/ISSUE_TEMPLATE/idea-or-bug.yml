@@ -1,0 +1,30 @@
+name: Idea or bug
+description: Share an idea or report something that is not working. A maintainer turns accepted reports into tickets.
+labels:
+  - idea-or-bug
+body:
+  - type: dropdown
+    id: kind
+    attributes:
+      label: Is this an idea or a bug?
+      options:
+        - Idea
+        - Bug
+    validations:
+      required: true
+
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened or what would you like?
+      description: For a bug, the steps you took and what happened. For an idea, what you would like and why.
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect?
+      description: For a bug, what you expected to happen instead. For an idea, how you would know it works.
+    validations:
+      required: true
