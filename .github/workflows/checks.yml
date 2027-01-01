@@ -1,0 +1,207 @@
+name: Checks
+
+# One shared quick-check workflow for every mirrored public repo. It runs on pull_request only,
+# with a read-only token and without workflow secrets. It is a pre-filter only: it never posts a
+# Forgejo status and never satisfies merge requirements on the private side.
+
+"on":
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+
+permissions:
+  contents: read
+  issues: read
+  pull-requests: read
+
+concurrency:
+  group: checks-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      rust: ${{ steps.detect.outputs.rust }}
+      python: ${{ steps.detect.outputs.python }}
+      yaml: ${{ steps.detect.outputs.yaml }}
+      pwsh: ${{ steps.detect.outputs.pwsh }}
+    steps:
+      - name: Check out the pull request head
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      - name: Detect languages in the tree
+        id: detect
+        run: |
+          set -euo pipefail
+          test -f Cargo.toml && echo rust=true >> "$GITHUB_OUTPUT" || echo rust=false >> "$GITHUB_OUTPUT"
+          if git ls-files '*.py' '*.pyi' | grep -q .; then
+            echo python=true >> "$GITHUB_OUTPUT"
+          else
+            echo python=false >> "$GITHUB_OUTPUT"
+          fi
+          if git ls-files '*.yml' '*.yaml' | grep -q .; then
+            echo yaml=true >> "$GITHUB_OUTPUT"
+          else
+            echo yaml=false >> "$GITHUB_OUTPUT"
+          fi
+          if git ls-files '*.ps1' '*.psm1' | grep -q .; then
+            echo pwsh=true >> "$GITHUB_OUTPUT"
+          else
+            echo pwsh=false >> "$GITHUB_OUTPUT"
+          fi
+
+  rust:
+    needs: plan
+    if: needs.plan.outputs.rust == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out the pull request head
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@b44f698425e1b3ccfaeb899c38d3b4f9f835041 # stable
+        with:
+          components: rustfmt, clippy
+
+      - name: cargo fmt
+        run: cargo fmt --check
+
+      - name: cargo clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+  python:
+    needs: plan
+    if: needs.plan.outputs.python == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out the pull request head
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      - name: ruff
+        run: |
+          set -euo pipefail
+          python3 -m pip install --disable-pip-version-check 'ruff==0.8.4'
+          ruff check .
+          ruff format --check .
+
+  yaml:
+    needs: plan
+    if: needs.plan.outputs.yaml == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out the pull request head
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      - name: yamllint
+        run: |
+          set -euo pipefail
+          python3 -m pip install --disable-pip-version-check 'yamllint==1.35.1'
+          yamllint .
+
+  pwsh:
+    needs: plan
+    if: needs.plan.outputs.pwsh == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    continue-on-error: true
+    steps:
+      - name: Check out the pull request head
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      - name: PSScriptAnalyzer
+        run: |
+          set -euo pipefail
+          if ! command -v pwsh >/dev/null 2>&1; then
+            echo "checks: pwsh not present, skipping PSScriptAnalyzer"
+            exit 0
+          fi
+          pwsh -NoLogo -Command "Install-Module PSScriptAnalyzer -RequiredVersion 1.21.0 -Force -Scope CurrentUser"
+          pwsh -NoLogo -Command "Invoke-ScriptAnalyzer -Recurse -Path . -Settings PSGallery"
+
+  typos:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out the pull request head
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      - name: typos
+        uses: crate-ci/typos@045b4b90b6b8d05caa5007f92c1160551339ce10 # v1.28.2
+
+  secrets:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out the pull request head
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: gitleaks
+        run: |
+          set -euo pipefail
+          ver=8.21.2
+          curl -fsSL -o gitleaks.tgz "https://github.com/gitleaks/gitleaks/releases/download/v${ver}/gitleaks_${ver}_linux_x64.tar.gz"
+          tar xzf gitleaks.tgz gitleaks
+          chmod +x gitleaks
+          ./gitleaks detect --source . --redact --no-banner
+
+  large:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+    steps:
+      - name: Check out scripts from main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: base
+          persist-credentials: false
+
+      - name: Check out the pull request head
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      - name: Large and binary files
+        run: python3 base/.github/checks/large_and_binary.py
+
+  allowed:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      PR_BODY: ${{ github.event.pull_request.body }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+    steps:
+      - name: Check out the default branch scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Allowed files
+        run: python3 .github/checks/allowed_files.py
