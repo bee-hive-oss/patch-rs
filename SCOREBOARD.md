@@ -77,6 +77,7 @@ Coverage columns added 2026-11-26. New rows include C lines %, C branches %, Rus
 | 2026-12-23 16:25 | `ec8462b` | 59 pass | clean | 47/49 | 42/42 | 47/49 | 76.5% | 65.4% | 79.0% | 66.8% | PR #122 merged Dec 23: Starter cases for -l, -E, --dry-run, -s, -d, -i, two-file patches, -p2 and --strip-trailing-cr (edits protected tests/) |
 | 2026-12-23 16:30 | `f6c68aa` | 60 pass | clean | 47/49 | 42/42 | 47/49 | 76.5% | 65.4% | 78.8% | 66.8% | PR #123 merged Dec 23: Integer overflow in parse_normal_hunk on max-value line numbers |
 | 2026-12-30 17:28 | `be84f7f` | 64 pass | clean | 47/49 | 48/48 | 47/49 | 76.5% | 65.4% | 78.9% | 66.8% | PR #125 merged Dec 30: Stop copying non-ed lines into ed scripts |
+| 2026-12-31 22:53 | `b30e83d` | 64 pass | clean | 47/49 | 48/48 | 47/49 | 76.5% | 65.4% | 78.9% | 66.8% | PR #129 merged Dec 31: docs: point Bee Hive OSS link at beehiveoss.org |
 
 ## Upstream C bugs fixed
 
