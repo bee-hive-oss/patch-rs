@@ -305,6 +305,7 @@ impl<'a> Engine<'a> {
             && matches!(file.kind, DiffKind::Context | DiffKind::NewContext)
             && let Some(error) = &file.parse_error
         {
+            self.say_ends_mid_line(file);
             return Err(error.clone());
         }
         let names = self.strip_names(file);
@@ -379,6 +380,7 @@ impl<'a> Engine<'a> {
         if file.kind != DiffKind::Ed && !pick.skip && self.opt.verbosity != Verbosity::Silent {
             self.say_patching(file, &names, &pick, &outname, patch_type);
         }
+        self.say_ends_mid_line(file);
         if file.hunks.is_empty()
             && let Some(error) = &file.parse_error
         {
@@ -399,6 +401,13 @@ impl<'a> Engine<'a> {
         }
         self.seen_file = true;
         Ok(())
+    }
+
+    /// GNU prints this under `-s` too.
+    fn say_ends_mid_line(&mut self, file: &FilePatch) {
+        if file.ends_mid_line {
+            self.say("patch unexpectedly ends in middle of line\n");
+        }
     }
 
     fn report_type_change(&mut self, file: &FilePatch, pick: &Pick, reverse: bool) {
@@ -3576,6 +3585,39 @@ patching file a.txt
             "Prereq: with multiple words at line 0 of patch\n"
         );
         assert_eq!(fs::read(root.join("a.txt")).unwrap(), b"one\ntwo\nthree\n");
+    }
+
+    #[test]
+    fn last_patch_line_without_newline_is_dropped() {
+        let _lock = cwd_lock().lock().unwrap_or_else(|err| err.into_inner());
+        let root = std::env::temp_dir().join(format!("patch-rs-mid-line-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let _tmp = TmpGuard(root.clone());
+        let original = std::env::current_dir().unwrap();
+        let _cwd = CwdGuard(original);
+        std::env::set_current_dir(&root).unwrap();
+        const CUT: &str = "patch unexpectedly ends in middle of line\n";
+        let patch = root.join("d.diff");
+
+        // Taken as it is, the new line would lose its newline in `f`.
+        fs::write("f", "a\nb\n").unwrap();
+        fs::write(&patch, "--- f\n+++ f\n@@ -2 +2 @@\n-b\n+x").unwrap();
+        let (status, output) = apply_in_dir(&patch, &["-s"]);
+        assert_eq!((status, output.as_str()), (2, CUT));
+        assert_eq!(fs::read("f").unwrap(), b"a\nb\n");
+
+        // The "\\" marker counts without its own newline.
+        fs::write(&patch, "--- f\n+++ f\n@@ -2 +2 @@\n-b\n+x\n\\ No newline at end of file").unwrap();
+        let (status, output) = apply_in_dir(&patch, &["-s"]);
+        assert_eq!((status, output.as_str()), (0, ""));
+        assert_eq!(fs::read("f").unwrap(), b"a\nx");
+
+        // Without its last line this git diff asks for nothing.
+        fs::write(&patch, "diff --git a/f b/f\nnew mode 100755").unwrap();
+        let (status, output) = apply_in_dir(&patch, &["-p1"]);
+        assert!(output.is_empty(), "{output}");
+        assert_eq!(status, 2);
     }
 
     /// Ticket #104. No terminal defaults to skipping after the two prompts.
