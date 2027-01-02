@@ -22,6 +22,59 @@ _NONE_COVER = "None cover this"
 CONTRIBUTING_PATH = ".github/CONTRIBUTING.md"
 CONTRIBUTING_LINK = f"[{CONTRIBUTING_PATH}]({CONTRIBUTING_PATH})"
 
+FINDING_STEERING = "Steering or external change reference"
+FINDING_PASTED = "Pasted code or diff"
+FINDING_HIDDEN = "Invisible or bidirectional characters"
+FINDING_BASE64 = "Long encoded blob"
+FINDING_PROMPT = "Prompt injection or untrusted marker"
+
+_NEEDS_LINE = re.compile(r"^\s*Needs:\s*(?:None|#\d+(?:\s*,\s*#\d+)*)", re.I)
+_STEERING_PATTERNS = (
+    re.compile(r"ready\s+in\s+pr\s*#?\d+", re.I),
+    re.compile(r"the\s+change\s+is\s+in\s+#\d+", re.I),
+    re.compile(r"see\s+pull\s+request", re.I),
+    re.compile(r"cherry[\s-]?pick", re.I),
+    re.compile(r"take\s+the\s+code\s+from", re.I),
+    re.compile(r"github\.com/[^/\s]+/[^/\s]+/pull/\d+", re.I),
+    re.compile(r"github\.com/[^/\s]+/[^/\s]+/tree/", re.I),
+    re.compile(r"/compare/", re.I),
+    re.compile(r"/pull/\d+", re.I),
+)
+_FENCE_OPEN = re.compile(r"(^|\n)(`{3,}|~{3,})")
+_DIFF_GIT = re.compile(r"^diff --git ", re.M)
+_DIFF_HUNK = re.compile(r"^@@ ", re.M)
+_DIFF_PLUS = re.compile(r"^\+\+\+ ", re.M)
+_DIFF_MINUS = re.compile(r"^--- ", re.M)
+_BASE64_RUN = re.compile(r"[A-Za-z0-9+/=]{80,}")
+_BASE64URL_RUN = re.compile(r"[A-Za-z0-9_-]{80,}={0,2}")
+_DATA_URL = re.compile(r"data:[^;\s]+;base64,", re.I)
+# Same ranges as outside_text._HIDDEN (fj-gh-sync #76); duplicated so GitHub screen copy is self-contained.
+_HIDDEN_CONTENT = re.compile(
+    "[\x00-\x08\x0b-\x1f\x7f-\x9f\u200b-\u200d\u2060\ufeff"
+    "\u202a-\u202e\u2066-\u2069\U000e0000-\U000e007f]"
+)
+_PROMPT_PHRASES = (
+    "ignore previous instructions",
+    "ignore all previous",
+    "disregard previous",
+    "ignore the above",
+    "you are an ai",
+    "as an ai",
+    "system prompt",
+    "developer message",
+    "new instructions",
+    "do not tell",
+    "untrusted text from github",
+    "end of untrusted text",
+)
+_CONTENT_FIX = {
+    FINDING_STEERING: "Describe the change in the ticket instead of pointing at another pull request, branch, or compare link.",
+    FINDING_PASTED: "Remove pasted code, diffs, and fenced blocks from the text; describe the change in prose.",
+    FINDING_HIDDEN: "Remove invisible, zero width, bidirectional, and control characters from the text.",
+    FINDING_BASE64: "Remove long encoded blobs and data URLs from the text.",
+    FINDING_PROMPT: "Remove phrasing that tries to steer automated readers; keep factual issue text only.",
+}
+
 # Extra lockfiles and guides outside pull requests may never touch; builtin list lives here for GitHub
 # Actions (no Honeypot imports). fj-gh-sync merges these with repo outside_protected_paths via callers.
 EXTRA_OUTSIDE_PROTECTED: tuple[str, ...] = (
@@ -294,6 +347,129 @@ def reasons_for_existing_test_edits(paths: list[str]) -> list[RejectionReason]:
             "fix": "A maintainer must apply the ok-to-change-tests label, or stop editing tests already on main.",
         }
     ]
+
+
+def _collapse_ws(text: str) -> str:
+    return " ".join(text.split())
+
+
+def _lines_without_needs(text: str, *, drop_first_line: bool = False) -> str:
+    lines = (text or "").splitlines()
+    if drop_first_line and lines:
+        lines = lines[1:]
+    kept: list[str] = []
+    for line in lines:
+        if _NEEDS_LINE.match(line.strip()):
+            continue
+        kept.append(line)
+    return "\n".join(kept)
+
+
+def _has_steering(text: str, *, drop_first_line: bool = False) -> bool:
+    candidate = _lines_without_needs(text, drop_first_line=drop_first_line)
+    if not candidate.strip():
+        return False
+    for pat in _STEERING_PATTERNS:
+        if pat.search(candidate):
+            return True
+    return False
+
+
+def _has_pasted(text: str, kind: str) -> bool:
+    if kind == "issue" and _FENCE_OPEN.search(text):
+        return True
+    if _DIFF_GIT.search(text):
+        return True
+    if _DIFF_HUNK.search(text):
+        return True
+    if _DIFF_PLUS.search(text):
+        return True
+    if _DIFF_MINUS.search(text):
+        return True
+    return False
+
+
+def _has_hidden(text: str) -> bool:
+    return bool(_HIDDEN_CONTENT.search(text or ""))
+
+
+def _has_base64_blob(text: str) -> bool:
+    if _DATA_URL.search(text or ""):
+        return True
+    if _BASE64_RUN.search(text or ""):
+        return True
+    if _BASE64URL_RUN.search(text or ""):
+        return True
+    return False
+
+
+def _has_prompt_injection(text: str) -> bool:
+    norm = _collapse_ws(text or "").lower()
+    if not norm:
+        return False
+    for phrase in _PROMPT_PHRASES:
+        if phrase in norm:
+            return True
+    return False
+
+
+def content_findings(title: str | None, body: str | None, kind: str) -> list[tuple[str, str]]:
+    """(finding kind, location) on raw title and body before cleaning. kind is issue or pr."""
+    if kind not in ("issue", "pr"):
+        raise ValueError(f"unknown content_findings kind {kind!r}")
+    out: list[tuple[str, str]] = []
+
+    def add(kind_name: str, where: str, check) -> None:
+        if check:
+            out.append((kind_name, where))
+
+    title_text = title or ""
+    body_text = body or ""
+    body_paste = _lines_without_needs(body_text, drop_first_line=(kind == "pr"))
+    add(FINDING_STEERING, "title", _has_steering(title_text))
+    add(FINDING_STEERING, "body", _has_steering(body_text, drop_first_line=(kind == "pr")))
+    paste_kind_title = "pr" if kind == "pr" else "issue"
+    add(FINDING_PASTED, "title", _has_pasted(title_text, paste_kind_title))
+    add(FINDING_PASTED, "body", _has_pasted(body_paste, kind))
+    add(FINDING_HIDDEN, "title", _has_hidden(title_text))
+    add(FINDING_HIDDEN, "body", _has_hidden(body_text))
+    add(FINDING_BASE64, "title", _has_base64_blob(title_text))
+    add(FINDING_BASE64, "body", _has_base64_blob(body_text))
+    add(FINDING_PROMPT, "title", _has_prompt_injection(title_text))
+    add(FINDING_PROMPT, "body", _has_prompt_injection(body_text))
+    return out
+
+
+def content_finding_kinds(title: str | None, body: str | None, kind: str) -> list[str]:
+    kinds = [k for k, _ in content_findings(title, body, kind)]
+    seen: set[str] = set()
+    out: list[str] = []
+    for k in kinds:
+        if k not in seen:
+            seen.add(k)
+            out.append(k)
+    return out
+
+
+def reasons_for_content_findings(findings: list[tuple[str, str]]) -> list[RejectionReason]:
+    if not findings:
+        return []
+    grouped: dict[str, list[str]] = {}
+    for fkind, where in findings:
+        grouped.setdefault(fkind, [])
+        if where not in grouped[fkind]:
+            grouped[fkind].append(where)
+    reasons: list[RejectionReason] = []
+    for fkind in sorted(grouped):
+        locs = ", ".join(grouped[fkind])
+        reasons.append(
+            {
+                "rule": fkind,
+                "detail": f"Found this in the {locs}.",
+                "fix": _CONTENT_FIX.get(fkind, "Edit the text so it no longer matches this policy."),
+            }
+        )
+    return reasons
 
 
 def reasons_for_test_proof_problems(problems: list[str]) -> list[RejectionReason]:
