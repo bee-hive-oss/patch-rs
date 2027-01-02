@@ -10,7 +10,6 @@ import format_check
 
 NEEDS_MAINTAINER_LABEL = "needs-maintainer"
 NEEDS_TEST_PROOF_LABEL = "needs-test-proof"
-TEST_APPROVAL_LABEL = "ok-to-change-tests"
 
 _TEST_NAME = re.compile(
     r"^(test_.*|.*_test\.[^/]+|.*\.test\.[^/]+|.*\.spec\.[^/]+|conftest\.py)$"
@@ -344,7 +343,11 @@ def reasons_for_existing_test_edits(paths: list[str]) -> list[RejectionReason]:
         {
             "rule": "Existing test file changes",
             "detail": f"This item changes existing tests at {listed}.",
-            "fix": "A maintainer must apply the ok-to-change-tests label, or stop editing tests already on main.",
+            "fix": (
+                "Outside contributors cannot edit or delete existing tests. If a test looks wrong, "
+                "open a test change report that names the test, explains why, and shows your evidence, "
+                "without edited test code."
+            ),
         }
     ]
 
