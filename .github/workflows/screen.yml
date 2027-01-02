@@ -200,6 +200,7 @@ jobs:
 
           protected_failures: list[str] = []
           test_failures: list[str] = []
+          content_failures: list[str] = []
           bouncer = base / ".github" / "outside_bouncer.py"
           if bouncer.is_file():
               import outside_bouncer  # noqa: E402
@@ -256,12 +257,38 @@ jobs:
                                   f"Existing test `{hit}` is modified in this pull request."
                               )
 
-          failed = bool(problems or protected_failures or test_failures)
+              def add_content_kinds(
+                  scan_title: str | None, scan_body: str | None, kind: str, prefix: str = ""
+              ) -> None:
+                  for item in outside_bouncer.content_finding_kinds(scan_title, scan_body, kind):
+                      line = f"{prefix}{item}" if prefix else item
+                      if line not in content_failures:
+                          content_failures.append(line)
+
+              if mode == "issue":
+                  labels = label_names(json.loads(os.environ.get("FORMAT_LABELS") or "[]"))
+                  if not idea_or_bug(labels, body):
+                      add_content_kinds(title, body, "issue")
+              else:
+                  add_content_kinds(title, body, "pr")
+                  if linked_issue is not None:
+                      ilabels = label_names(linked_issue.get("labels"))
+                      ibody = linked_issue.get("body")
+                      if not idea_or_bug(ilabels, ibody):
+                          add_content_kinds(
+                              linked_issue.get("title"),
+                              ibody,
+                              "issue",
+                              prefix="linked issue: ",
+                          )
+
+          failed = bool(problems or protected_failures or test_failures or content_failures)
           if not failed:
               note("### Format check\n\nPassed.")
               if bouncer.is_file():
                   note("### Protected files check\n\nPassed.")
                   note("### Test policy check\n\nPassed.")
+                  note("### Content check\n\nPassed.")
               sys.exit(0)
 
           if problems:
@@ -277,6 +304,12 @@ jobs:
           if test_failures:
               block = "### Test policy check\n\nFailed.\n\n" + "\n".join(
                   f"- {line}" for line in test_failures
+              )
+              note(block)
+              print(block, file=sys.stderr)
+          if content_failures:
+              block = "### Content check\n\nFailed.\n\n" + "\n".join(
+                  f"- {line}" for line in content_failures
               )
               note(block)
               print(block, file=sys.stderr)
