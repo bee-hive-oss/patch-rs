@@ -18,7 +18,8 @@ const MAX_COMPONENTS: usize = 1024;
 ///
 /// Absolute paths and names with no directory prefix skip the walk, matching
 /// `traverse_another_path`. A missing directory is allowed: patch creates it.
-/// `false` means the C code would fail with `ELOOP` or `EXDEV`.
+/// `false` means the C code would fail with `ELOOP` or `EXDEV`. That includes
+/// a step that is a file, because the C code then tries to read it as a link.
 pub fn allows_output_from(root: &Path, path: &str) -> bool {
     if path.starts_with('/') || !path.contains('/') {
         return true;
@@ -78,7 +79,8 @@ fn walk(root: &Path, dir_parts: &[String]) -> Result<(), ()> {
                 }
             }
             Ok(meta) if meta.is_dir() => loc.push(comp),
-            Ok(_) => return Ok(()),
+            // A file where a directory has to be.
+            Ok(_) => return Err(()),
         }
     }
     Ok(())
@@ -157,6 +159,10 @@ mod tests {
         assert!(allows_output_from(&dir.0, "file"));
         assert!(allows_output_from(&dir.0, "new/dir/file"));
         assert!(!allows_output_from(&dir.0, "../outside"));
+
+        fs::write(dir.0.join("file"), "").unwrap();
+        assert!(allows_output_from(&dir.0, "file"));
+        assert!(!allows_output_from(&dir.0, "file/x"));
     }
 
     #[test]

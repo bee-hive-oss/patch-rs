@@ -229,7 +229,7 @@ impl<'a> Engine<'a> {
             return Err(format!("patch line {line} contains NUL byte"));
         }
         let need_header = self.opt.original.is_none() && !self.opt.posix;
-        let parsed = diff::parse_patch_ex(
+        let mut parsed = diff::parse_patch_ex(
             &input,
             need_header,
             self.opt.forced_diff,
@@ -237,6 +237,9 @@ impl<'a> Engine<'a> {
         )?;
         if parsed.files.is_empty() {
             return self.no_files(&input);
+        }
+        for file in &mut parsed.files {
+            file.forget_times_of_dropped_names(self.opt.strip);
         }
         for file in &parsed.files {
             if self.was_git && !file.git {
@@ -265,6 +268,10 @@ impl<'a> Engine<'a> {
             if let Some(from) = &self.opt.original
                 && let Some(to) = &self.opt.output
             {
+                let info = self.load_input(from, S_IFREG)?;
+                if info.refused {
+                    return Ok(EXIT_FAILURE);
+                }
                 if self.opt.verbosity != Verbosity::Silent {
                     let verb = if self.opt.dry_run {
                         "checking"
@@ -277,13 +284,12 @@ impl<'a> Engine<'a> {
                         self.opt.quote(from)
                     ));
                 }
-                // `-o -` still copies to stdout under --dry-run. A named -o
-                // file is left untouched.
-                let data = fs::read(from).unwrap_or_default();
+                // GNU copies under --dry-run too. The -o file is already
+                // open, and so empty, at this point.
                 if to == "-" {
-                    self.write_patched_stdout(&data);
-                } else if !self.opt.dry_run {
-                    self.write_output_bytes(Path::new(to), &data, None)?;
+                    self.write_patched_stdout(&info.data)?;
+                } else {
+                    self.write_output_bytes(Path::new(to), &info.data, None)?;
                 }
             }
             return Ok(0);
@@ -311,10 +317,13 @@ impl<'a> Engine<'a> {
         let patch_type = patch_file_type(file);
         let mut reverse = self.opt.reverse;
         let mut pick = self.select_name(file, &names, patch_type, &mut reverse);
-        if self.opt.verbosity == Verbosity::Verbose {
-            self.say_kind(file.kind);
+        // GNU prints no more about a diff that it has skipped by now.
+        if self.opt.verbosity != Verbosity::Silent && !pick.skip {
+            self.describe_patch(file);
         }
-        if pick.name.is_none() {
+        if pick.skip {
+            // Already explained.
+        } else if pick.name.is_none() {
             if let Some(name) = self.missing_name(file) {
                 pick.name = Some(name);
             } else {
@@ -368,9 +377,6 @@ impl<'a> Engine<'a> {
             pick.skip = true;
             self.somefailed = true;
         }
-        if file.strip_trailing_cr && self.opt.verbosity != Verbosity::Silent {
-            self.say("(Stripping trailing CRs from patch; use --binary to disable.)\n");
-        }
         // GNU checks `Prereq:` in `scan_input`, after the read-only test and
         // before "patching file". Ed scripts never reach `scan_input`.
         if !pick.skip && file.kind != DiffKind::Ed {
@@ -385,7 +391,7 @@ impl<'a> Engine<'a> {
             return Err(error.clone());
         }
         if file.kind == DiffKind::Ed {
-            self.apply_ed(file, &pick, &outname, &info)?;
+            self.apply_ed(file, &pick, &outname, &info, reverse)?;
             self.seen_file = true;
             return Ok(());
         }
@@ -435,9 +441,6 @@ impl<'a> Engine<'a> {
             self.say("No file to patch.  Skipping patch.\n");
             return None;
         }
-        if self.opt.verbosity == Verbosity::Silent {
-            return None;
-        }
         loop {
             let answer = self.ask("File to patch: ");
             if let Some(name) = answer_filename(&answer) {
@@ -450,9 +453,24 @@ impl<'a> Engine<'a> {
             }
             // GNU treats any answer whose first byte is not `n` as a skip.
             if !self.ask("Skip this patch? [y] ").starts_with('n') {
-                self.say("Skipping patch.\n");
+                if self.opt.verbosity != Verbosity::Silent {
+                    self.say("Skipping patch.\n");
+                }
                 return None;
             }
+        }
+    }
+
+    fn describe_patch(&mut self, file: &FilePatch) {
+        if self.opt.verbosity == Verbosity::Verbose {
+            self.say_kind(file.kind);
+        }
+        if file.indent > 0 {
+            let plural = if file.indent == 1 { "" } else { "s" };
+            self.say(&format!("(Patch is indented {} space{plural}.)\n", file.indent));
+        }
+        if file.strip_trailing_cr {
+            self.say("(Stripping trailing CRs from patch; use --binary to disable.)\n");
         }
     }
 
@@ -1144,13 +1162,13 @@ impl Engine<'_> {
             return answer;
         }
         if (self.opt.posix || io::stdout().is_terminal())
-            && let Ok(mut tty) = File::open("/dev/tty")
+            && let Ok(tty) = File::open("/dev/tty")
         {
-            let mut buf = [0u8; 256];
-            if let Ok(n) = tty.read(&mut buf)
-                && n > 0
-            {
-                return String::from_utf8_lossy(&buf[..n]).into_owned();
+            let mut answer = Vec::new();
+            match io::BufRead::read_until(&mut io::BufReader::new(tty), b'\n', &mut answer) {
+                Ok(0) => self.say("EOF"),
+                Ok(_) => return String::from_utf8_lossy(&answer).into_owned(),
+                Err(_) => {}
             }
         }
         self.say("\n");
@@ -1463,8 +1481,7 @@ impl Engine<'_> {
         if self.opt.output.as_deref() == Some("-") {
             // GNU dups stdout for the file and points stdout at stderr, so
             // the patched bytes stay on the original stdout, dry-run included.
-            self.write_patched_stdout(&applied.output);
-            return Ok(());
+            return self.write_patched_stdout(&applied.output);
         }
         if self.opt.output.is_some() {
             if let Some(out) = self.outfile.as_mut() {
@@ -1484,7 +1501,7 @@ impl Engine<'_> {
         let delete = zero
             && (self.opt.remove_empty
                 || (!self.opt.posix && says_new == 2)
-                || info.kind == S_IFLNK);
+                || patch_file_type(file) == S_IFLNK);
         let backup = self.wants_backup(applied);
         if delete {
             if self.opt.dry_run {
@@ -1535,7 +1552,6 @@ impl Engine<'_> {
             return Ok(());
         }
         let mode = output_mode(file, info, applied);
-        let previous = file_ids(out, self.opt.follow_symlinks);
         // A git diff that edits an existing file keeps the old bytes readable
         // until a later patch in the series needs this output inode.
         let delay = file.git && says(file, applied.reverse) != 2 && self.opt.output.is_none();
@@ -1549,17 +1565,7 @@ impl Engine<'_> {
                 mtime,
             });
         } else {
-            if backup {
-                self.create_backup(out, previous.is_some(), false)?;
-            }
-            self.reject_newline_name(Path::new(out))?;
-            self.place(Path::new(out), &applied.output, mode)
-                .map_err(|err| format!("write error : {}", cli::io_error_text(&err)))?;
-            if let Some((sec, nsec)) = mtime {
-                set_mtime(Path::new(out), sec, nsec)
-                    .map_err(|err| format!("write error : {}", cli::io_error_text(&err)))?;
-            }
-            self.note_replaced(out, previous);
+            self.replace_file(out, &applied.output, mode, backup, mtime)?;
         }
         if file.rename
             && let Some(src) = &pick.name
@@ -1589,19 +1595,35 @@ impl Engine<'_> {
     fn flush_queued_outputs(&mut self) -> Result<(), String> {
         let pending = std::mem::take(&mut self.pending_outputs);
         for item in pending {
-            let previous = file_ids(&item.path, self.opt.follow_symlinks);
-            if item.backup {
-                self.create_backup(&item.path, previous.is_some(), false)?;
-            }
-            self.reject_newline_name(Path::new(&item.path))?;
-            self.place(Path::new(&item.path), &item.bytes, item.mode)
-                .map_err(|err| format!("write error : {}", cli::io_error_text(&err)))?;
-            if let Some((sec, nsec)) = item.mtime {
-                set_mtime(Path::new(&item.path), sec, nsec)
-                    .map_err(|err| format!("write error : {}", cli::io_error_text(&err)))?;
-            }
-            self.note_replaced(&item.path, previous);
+            self.replace_file(&item.path, &item.bytes, item.mode, item.backup, item.mtime)?;
         }
+        Ok(())
+    }
+
+    /// Replace `out`, or create it. The new file is complete before the old
+    /// one moves to its backup, so a full disk does not take `out` away.
+    fn replace_file(
+        &mut self,
+        out: &str,
+        data: &[u8],
+        mode: Option<u32>,
+        backup: bool,
+        mtime: Option<(i64, u32)>,
+    ) -> Result<(), String> {
+        let path = Path::new(out);
+        let write_error = |err: io::Error| format!("write error : {}", cli::io_error_text(&err));
+        let previous = file_ids(out, self.opt.follow_symlinks);
+        self.reject_newline_name(path)?;
+        let new = self.write_beside(path, data, mode).map_err(write_error)?;
+        if backup && let Err(err) = self.create_backup(out, previous.is_some(), false) {
+            let _ = fs::remove_file(&new);
+            return Err(err);
+        }
+        move_into_place(&new, path).map_err(write_error)?;
+        if let Some((sec, nsec)) = mtime {
+            set_mtime(path, sec, nsec).map_err(write_error)?;
+        }
+        self.note_replaced(out, previous);
         Ok(())
     }
 
@@ -1688,6 +1710,13 @@ impl Engine<'_> {
         }
         let bak = self.backup_name(path);
         let dest = Path::new(&bak);
+        if last_has_newline(dest) {
+            return Err(format!(
+                "Can't rename file {} to {} : Invalid byte sequence",
+                self.opt.quote(path),
+                self.opt.quote(&bak)
+            ));
+        }
         if !exists {
             return self.create_empty_backup(dest);
         }
@@ -1768,13 +1797,7 @@ impl Engine<'_> {
     }
 
     fn ensure_backup_dir(&self, dest: &Path) -> Result<(), String> {
-        let Some(parent) = dest.parent() else {
-            return Ok(());
-        };
-        if parent.as_os_str().is_empty() || parent.exists() {
-            return Ok(());
-        }
-        fs::create_dir_all(parent).map_err(|err| {
+        create_parent(dest).map_err(|err| {
             format!(
                 "Can't create file {} : {}",
                 self.opt.quote(&dest.display().to_string()),
@@ -1941,6 +1964,7 @@ impl Engine<'_> {
     }
 
     fn write_reject(&mut self, path: &str, data: &[u8]) -> Result<(), String> {
+        self.reject_newline_name(Path::new(path))?;
         let append = self.reject_created.iter().any(|seen| seen == path);
         let result = if append {
             OpenOptions::new()
@@ -1971,6 +1995,7 @@ impl Engine<'_> {
         pick: &Pick,
         outname: &Option<String>,
         info: &InputInfo,
+        reverse: bool,
     ) -> Result<(), String> {
         if pick.skip || self.opt.dry_run {
             return Ok(());
@@ -2023,44 +2048,54 @@ impl Engine<'_> {
             let _ = fs::remove_file(&out_path);
             return Err("ed FAILED".to_string());
         }
-        let data = fs::read(&out_path).unwrap_or_default();
+        let data = fs::read(&out_path);
         let _ = fs::remove_file(&out_path);
-        if self.opt.output.as_deref() == Some("-") {
-            self.write_patched_stdout(&data);
-            return Ok(());
-        }
-        if self.opt.output.is_some() {
-            if let Some(out) = self.outfile.as_mut() {
-                out.write_all(&data)
-                    .map_err(|err| format!("write error : {}", cli::io_error_text(&err)))?;
-            }
-            return Ok(());
-        }
-        if let Some(name) = outname {
-            let mode = if info.exists { Some(info.mode) } else { None };
-            self.reject_newline_name(Path::new(name))?;
-            self.place(Path::new(name), &data, mode)
-                .map_err(|err| format!("write error : {}", cli::io_error_text(&err)))?;
-        }
-        Ok(())
+        let output = data.map_err(|err| {
+            format!(
+                "Can't open file {} : {}",
+                self.opt.quote(&out_path.display().to_string()),
+                cli::io_error_text(&err)
+            )
+        })?;
+        // The whole script counts as one hunk that applied.
+        let applied = Applied {
+            output,
+            failed: 0,
+            hunk_count: 1,
+            skip: false,
+            reverse,
+            reject: Vec::new(),
+            mismatch: false,
+            conflict: false,
+        };
+        self.finish_output(file, pick, outname, info, &applied)
     }
 
     fn place(&mut self, path: &Path, data: &[u8], mode: Option<u32>) -> Result<(), io::Error> {
-        if mode.is_some_and(|bits| bits & S_IFMT == S_IFLNK) {
-            return self.place_symlink(path, data);
-        }
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-            && !parent.exists()
-        {
-            fs::create_dir_all(parent)?;
-        }
+        let new = self.write_beside(path, data, mode)?;
+        move_into_place(&new, path)
+    }
+
+    /// Write what `path` shall hold to a new file next to it. A git
+    /// mode-120000 result becomes a real symlink. The link text is the hunk
+    /// output, including a missing trailing newline.
+    fn write_beside(
+        &mut self,
+        path: &Path,
+        data: &[u8],
+        mode: Option<u32>,
+    ) -> Result<PathBuf, io::Error> {
+        create_parent(path)?;
         self.tmp_seq += 1;
         let tmp_name = format!(".patch-rs-{}-{}", std::process::id(), self.tmp_seq);
         let tmp = match path.file_name() {
             Some(_) => path.with_file_name(tmp_name),
             None => PathBuf::from(tmp_name),
         };
+        if mode.is_some_and(|bits| bits & S_IFMT == S_IFLNK) {
+            std::os::unix::fs::symlink(std::ffi::OsStr::from_bytes(data), &tmp)?;
+            return Ok(tmp);
+        }
         let write_result = (|| -> io::Result<()> {
             let mut file = OpenOptions::new()
                 .write(true)
@@ -2077,34 +2112,7 @@ impl Engine<'_> {
             let _ = fs::remove_file(&tmp);
             return Err(err);
         }
-        if let Err(err) = fs::rename(&tmp, path) {
-            let _ = fs::remove_file(&tmp);
-            return Err(err);
-        }
-        Ok(())
-    }
-
-    /// Write a git mode-120000 result as a real symlink. The link text is the
-    /// hunk output, including a missing trailing newline.
-    fn place_symlink(&mut self, path: &Path, data: &[u8]) -> Result<(), io::Error> {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-            && !parent.exists()
-        {
-            fs::create_dir_all(parent)?;
-        }
-        self.tmp_seq += 1;
-        let tmp_name = format!(".patch-rs-{}-{}", std::process::id(), self.tmp_seq);
-        let tmp = match path.file_name() {
-            Some(_) => path.with_file_name(tmp_name),
-            None => PathBuf::from(tmp_name),
-        };
-        std::os::unix::fs::symlink(std::ffi::OsStr::from_bytes(data), &tmp)?;
-        if let Err(err) = fs::rename(&tmp, path) {
-            let _ = fs::remove_file(&tmp);
-            return Err(err);
-        }
-        Ok(())
+        Ok(tmp)
     }
 
     fn write_output_bytes(
@@ -2214,14 +2222,15 @@ impl Engine<'_> {
     }
 
     /// Patched file bytes for `-o -`, on the original standard output.
-    fn write_patched_stdout(&mut self, bytes: &[u8]) {
+    fn write_patched_stdout(&mut self, bytes: &[u8]) -> Result<(), String> {
         if let Some(buf) = self.patched_capture.as_mut() {
             buf.extend_from_slice(bytes);
-            return;
+            return Ok(());
         }
         let mut out = io::stdout().lock();
-        let _ = out.write_all(bytes);
-        let _ = out.flush();
+        out.write_all(bytes)
+            .and_then(|()| out.flush())
+            .map_err(|err| format!("write error : {}", cli::io_error_text(&err)))
     }
 
     fn fatal_print(&self, message: &str) {
@@ -2247,6 +2256,30 @@ struct LocateCursor<'a> {
     apply_anyway: &'a mut bool,
     skip: &'a mut bool,
     mismatch: &'a mut bool,
+}
+
+/// Create the missing directories above `path`. As in GNU patch, no new name
+/// may hold a newline.
+fn create_parent(path: &Path) -> io::Result<()> {
+    let Some(parent) = path.parent() else {
+        return Ok(());
+    };
+    if parent.as_os_str().is_empty() || parent.exists() {
+        return Ok(());
+    }
+    if parent
+        .ancestors()
+        .any(|dir| last_has_newline(dir) && !dir.exists())
+    {
+        return Err(io::Error::other("Invalid byte sequence"));
+    }
+    fs::create_dir_all(parent)
+}
+
+fn move_into_place(new: &Path, path: &Path) -> io::Result<()> {
+    fs::rename(new, path).inspect_err(|_| {
+        let _ = fs::remove_file(new);
+    })
 }
 
 fn reject_style(opt: &Options, kind: DiffKind) -> RejectStyle {
@@ -2855,6 +2888,27 @@ mod tests {
     }
 
     #[test]
+    fn a_name_that_p_drops_has_no_epoch_time() {
+        let _lock = cwd_lock().lock().unwrap_or_else(|err| err.into_inner());
+        let root = std::env::temp_dir().join(format!("patch-rs-dropped-{}", std::process::id()));
+        let _tmp = TmpGuard(root.clone());
+        let _cwd = CwdGuard(std::env::current_dir().unwrap());
+        fs::create_dir_all(&root).unwrap();
+        std::env::set_current_dir(&root).unwrap();
+        let epoch = "1970-01-01 00:00:00 +0000";
+
+        fs::write("f", "a\n").unwrap();
+        fs::write("p", format!("--- old\t{epoch}\n+++ b/f\n@@ -0,0 +1 @@\n+new\n")).unwrap();
+        let (code, out) = apply_in_dir(Path::new("p"), &["-p1", "-f"]);
+        assert_eq!((code, out.as_str()), (0, "patching file f\n"));
+        assert_eq!(fs::read("f").unwrap(), b"new\na\n");
+
+        fs::write("p", format!("--- a/f\n+++ new\t{epoch}\n@@ -1,2 +0,0 @@\n-new\n-a\n")).unwrap();
+        assert_eq!(apply_in_dir(Path::new("p"), &["-p1", "-f"]).0, 0);
+        assert_eq!(fs::read("f").unwrap(), b"");
+    }
+
+    #[test]
     fn reverse_delete_rejects_out_of_tree_names() {
         let _lock = cwd_lock().lock().unwrap_or_else(|err| err.into_inner());
 
@@ -3381,6 +3435,53 @@ Hunk #1 FAILED at 1.
     }
 
     #[test]
+    fn ed_result_is_written_like_any_other_patch() {
+        let _lock = cwd_lock().lock().unwrap_or_else(|err| err.into_inner());
+        let root = std::env::temp_dir().join(format!("patch-rs-ed-out-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let _tmp = TmpGuard(root.clone());
+        let original = std::env::current_dir().unwrap();
+        let _cwd = CwdGuard(original);
+        std::env::set_current_dir(&root).unwrap();
+
+        fs::write("f", "a\nb\n").unwrap();
+        let patch = root.join("e.diff");
+        fs::write(&patch, "2c\nc\n.\n").unwrap();
+        let (status, output) = apply_in_dir(&patch, &["-e", "-b", "f"]);
+        assert_eq!(status, 0, "{output}");
+        assert_eq!(fs::read("f").unwrap(), b"a\nc\n");
+        assert_eq!(fs::read("f.orig").unwrap(), b"a\nb\n");
+
+        fs::write(&patch, "1,2d\n").unwrap();
+        let (status, output) = apply_in_dir(&patch, &["-e", "-E", "f"]);
+        assert_eq!(status, 0, "{output}");
+        assert!(!Path::new("f").exists());
+    }
+
+    #[test]
+    fn empty_patch_does_not_copy_an_unreadable_file() {
+        let _lock = cwd_lock().lock().unwrap_or_else(|err| err.into_inner());
+        let root = std::env::temp_dir().join(format!("patch-rs-empty-o-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("dir")).unwrap();
+        let _tmp = TmpGuard(root.clone());
+        let original = std::env::current_dir().unwrap();
+        let _cwd = CwdGuard(original);
+        std::env::set_current_dir(&root).unwrap();
+
+        fs::write("empty", "").unwrap();
+        let (status, output) = apply_in_dir(Path::new("empty"), &["-o", "out", "dir"]);
+        assert_eq!(output, "File dir is not a regular file -- refusing to patch\n");
+        assert_eq!(status, 1);
+
+        fs::write("f", "a\n").unwrap();
+        let (status, output) = apply_in_dir(Path::new("empty"), &["--dry-run", "-o", "out", "f"]);
+        assert_eq!(status, 0, "{output}");
+        assert_eq!(fs::read("out").unwrap(), b"a\n");
+    }
+
+    #[test]
     fn missing_backup_quotes_spaced_name() {
         let _lock = cwd_lock().lock().unwrap_or_else(|err| err.into_inner());
         let root = std::env::temp_dir().join(format!("patch-rs-stat-quote-{}", std::process::id()));
@@ -3404,6 +3505,83 @@ Cannot stat file 'a b', skipping backup
 1 out of 1 hunk FAILED -- saving rejects to file 'a b.rej'
 "
         );
+    }
+
+    /// The new link cannot be made, because its target is too long. A full
+    /// disk fails at the same step. The old link must not be gone then.
+    #[test]
+    fn a_failed_write_leaves_the_old_file_in_place() {
+        let _lock = cwd_lock().lock().unwrap_or_else(|err| err.into_inner());
+        let root = std::env::temp_dir().join(format!("patch-rs-failed-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let _tmp = TmpGuard(root.clone());
+        let _cwd = CwdGuard(std::env::current_dir().unwrap());
+        std::env::set_current_dir(&root).unwrap();
+
+        std::os::unix::fs::symlink("old", "l").unwrap();
+        let long = "x".repeat(5000);
+        let none = "\\ No newline at end of file\n";
+        let patch = format!(
+            "diff --git a/l b/l\nindex 1..2 120000\n--- a/l\n+++ b/l\n@@ -1 +1 @@\n-old\n{none}+{long}\n{none}"
+        );
+        fs::write("p", patch).unwrap();
+        let (status, output) = apply_in_dir(Path::new("p"), &["-p1", "-b"]);
+        assert_eq!(status, 2, "{output}");
+        assert_eq!(fs::read_link("l").unwrap(), Path::new("old"));
+        assert_eq!(fs::read_dir(".").unwrap().count(), 2, "only l and p");
+    }
+
+    /// `git diff -D` leaves out what a deleted link points to. Undoing that
+    /// makes no link, and the rest of the patch still applies.
+    #[test]
+    fn a_new_link_without_a_target_is_left_out() {
+        let _lock = cwd_lock().lock().unwrap_or_else(|err| err.into_inner());
+        let root = std::env::temp_dir().join(format!("patch-rs-no-target-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let _tmp = TmpGuard(root.clone());
+        let _cwd = CwdGuard(std::env::current_dir().unwrap());
+        std::env::set_current_dir(&root).unwrap();
+
+        fs::write("f", "b\n").unwrap();
+        let patch = "diff --git a/l b/l\ndeleted file mode 120000\nindex 1..0\n\
+                     diff --git a/f b/f\nindex 1..2 100644\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n-a\n+b\n";
+        fs::write("p", patch).unwrap();
+        let (status, output) = apply_in_dir(Path::new("p"), &["-p1", "-R"]);
+        assert_eq!(status, 0, "{output}");
+        assert_eq!(output, "patching symbolic link l\npatching file f\n");
+        assert_eq!(fs::read("f").unwrap(), b"a\n");
+        assert!(!Path::new("l").is_symlink());
+    }
+
+    /// Like GNU patch, never make a new name with a newline: no directory, no
+    /// reject, and no backup. The file itself stays as it was.
+    #[test]
+    fn no_new_name_holds_a_newline() {
+        let _lock = cwd_lock().lock().unwrap_or_else(|err| err.into_inner());
+        let root = std::env::temp_dir().join(format!("patch-rs-newline-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let _tmp = TmpGuard(root.clone());
+        let _cwd = CwdGuard(std::env::current_dir().unwrap());
+        std::env::set_current_dir(&root).unwrap();
+
+        fs::write("a\nb", "a\n").unwrap();
+        let new_dir = "--- /dev/null\n+++ \"d\\nx/f\"\n@@ -0,0 +1 @@\n+a\n";
+        let reject = "--- \"a\\nb\"\n+++ \"a\\nb\"\n@@ -1 +1 @@\n-z\n+y\n";
+        let backup = "--- \"a\\nb\"\n+++ \"a\\nb\"\n@@ -1 +1 @@\n-a\n+b\n";
+        for (text, args) in [
+            (new_dir, &["-p0"][..]),
+            (reject, &["-p0"]),
+            (backup, &["-p0", "-b"]),
+        ] {
+            fs::write("p", text).unwrap();
+            let (status, output) = apply_in_dir(Path::new("p"), args);
+            assert_eq!(status, 2, "{output}");
+            assert_eq!(fs::read("a\nb").unwrap(), b"a\n");
+            assert_eq!(fs::read_dir(".").unwrap().count(), 2, "{output}");
+        }
     }
 
     /// Ticket #102. `-u`/`-c`/`-n`/`-e` reject another plain format. An ed
@@ -3498,6 +3676,39 @@ q
                 assert_eq!(output, "", "{flag} {name}: {output}");
             }
         }
+    }
+
+    #[test]
+    fn hints_about_the_patch_come_first() {
+        let _lock = cwd_lock().lock().unwrap_or_else(|err| err.into_inner());
+        let root = std::env::temp_dir().join(format!("patch-rs-hints-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let _tmp = TmpGuard(root.clone());
+        let original = std::env::current_dir().unwrap();
+        let _cwd = CwdGuard(original);
+        std::env::set_current_dir(&root).unwrap();
+
+        let patch = root.join("d.diff");
+        fs::write(&patch, "  --- f\r\n  +++ f\r\n  @@ -1 +1 @@\r\n  -a\r\n  +b\r\n").unwrap();
+        let (status, output) = apply_in_dir(&patch, &["-p0"]);
+        assert_eq!(status, 1);
+        let hints = "(Patch is indented 2 spaces.)\n\
+                     (Stripping trailing CRs from patch; use --binary to disable.)\n";
+        let missing = format!("{hints}can't find file to patch at input line 3\n");
+        assert!(output.starts_with(&missing), "{output}");
+
+        fs::write("f", "a\n").unwrap();
+        let (status, output) = apply_in_dir(&patch, &["-p0"]);
+        assert_eq!(status, 0, "{output}");
+        assert_eq!(output, format!("{hints}patching file f\n"));
+        assert_eq!(fs::read("f").unwrap(), b"b\n");
+
+        // Skipped before the format is of any interest.
+        fs::write(&patch, "--- f\n+++ /dev/null\n@@ -1 +0,0 @@\n-a\n").unwrap();
+        fs::remove_file("f").unwrap();
+        let (_, output) = apply_in_dir(&patch, &["-p0", "-N", "--verbose"]);
+        assert!(!output.contains("ooks like"), "{output}");
     }
 
     /// Ticket #103. `Prereq:` is checked before "patching file".
@@ -3694,6 +3905,12 @@ Skipping patch.
         assert!(output.contains("File to patch: missing\n"), "{output}");
         assert!(output.contains("Skip this patch? [y] \nSkipping patch.\n"), "{output}");
         assert!(!root.join("missing").exists());
+
+        // `-s` leaves out the hints, not the question.
+        let (status, output) = apply_answered(&root.join("u.diff"), &["-s"], &["real\n"]);
+        assert_eq!(status, 0, "{output}");
+        assert!(output.ends_with("File to patch: real\n"), "{output}");
+        assert_eq!(fs::read(root.join("real")).unwrap(), b"one\nTWO\nthree\n");
 
         fs::write(root.join("real"), "one\ntwo\nthree\n").unwrap();
         let (status, output) =

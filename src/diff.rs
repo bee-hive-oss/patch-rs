@@ -146,6 +146,8 @@ pub struct FilePatch {
     pub parse_error: Option<String>,
     /// Drop a trailing CR from hunk lines. Cleared by `--binary`.
     pub strip_trailing_cr: bool,
+    /// Columns that were in front of every line of the hunks.
+    pub indent: i64,
     /// First word after `Prereq:`, the way GNU stores `revision`.
     pub prereq: Option<String>,
     /// How many `Prereq:` lines had more than one word.
@@ -171,13 +173,10 @@ struct SrcLine {
 /// already supplied the name. `forced` is `-u`, `-c`, `-n`, or `-e`.
 pub fn parse_patch_ex(
     input: &[u8],
-    mut need_header: bool,
-    forced: ForcedDiff,
+    need_header: bool,
+    mut forced: ForcedDiff,
     binary: bool,
 ) -> Result<Parsed, String> {
-    if matches!(forced, ForcedDiff::Normal | ForcedDiff::Ed) {
-        need_header = false;
-    }
     let lines = split_lines(input);
     if lines.is_empty() {
         return Ok(Parsed {
@@ -189,6 +188,7 @@ pub fn parse_patch_ex(
     let mut files = Vec::new();
     let mut index = 0usize;
     while index < lines.len() {
+        let need_header = need_header && !matches!(forced, ForcedDiff::Normal | ForcedDiff::Ed);
         if lines[index..].iter().all(|line| line.raw.is_empty()) {
             break;
         }
@@ -210,6 +210,8 @@ pub fn parse_patch_ex(
         let file = file.unwrap();
         let stop = file.parse_error.is_some();
         files.push(file);
+        // `-u`, `-c`, `-n`, and `-e` name the format of the first diff only.
+        forced = ForcedDiff::Unspecified;
         // GNU dies when it reads a bad hunk, so nothing after it is a new file.
         if stop || next <= index {
             break;
@@ -300,7 +302,6 @@ fn parse_one(
     let mut kind = None;
     let mut hunks = Vec::new();
     let mut ed_script = Vec::new();
-    let mut saw_header = false;
     // First ed command. GNU still returns an ed script at EOF under `-u`/`-c`/`-n`.
     let mut ed_at: Option<usize> = None;
     let mut prereq: Option<String> = None;
@@ -315,16 +316,18 @@ fn parse_one(
         let trimmed = trim_indent(&text);
 
         if trimmed.starts_with("diff --git ") {
-            if saw_header || extended || !hunks.is_empty() {
+            // The patch before this one ends here if it has something to do.
+            // Other headers seen so far were text, or a diff without hunks.
+            if extended {
                 break;
             }
             need_header = false;
-            if let Some((old, new)) = git_pair(trimmed.as_bytes()) {
-                old_name = Some(old);
-                new_name = Some(new);
-            }
+            (old_name, new_name) = git_pair(trimmed.as_bytes()).unzip();
+            old_timestr.clear();
+            new_timestr.clear();
+            old_stamp = -1;
+            new_stamp = -1;
             git = true;
-            saw_header = true;
             index += 1;
             continue;
         }
@@ -392,7 +395,6 @@ fn parse_one(
         if let Some(rest) = trimmed.strip_prefix("Index:") {
             let (name, _) = fetch_name(rest.as_bytes());
             index_name = name;
-            saw_header = true;
             need_header = false;
             strip_cr = line_has_cr(line);
             index += 1;
@@ -418,7 +420,6 @@ fn parse_one(
             new_name = name;
             new_timestr = timestr;
             new_stamp = stamp;
-            saw_header = true;
             need_header = false;
             strip_cr = line_has_cr(line);
             index += 1;
@@ -429,7 +430,6 @@ fn parse_one(
             old_name = name;
             old_timestr = timestr;
             old_stamp = stamp;
-            saw_header = true;
             need_header = false;
             strip_cr = line_has_cr(line);
             index += 1;
@@ -440,7 +440,6 @@ fn parse_one(
             old_name = name;
             old_timestr = timestr;
             old_stamp = stamp;
-            saw_header = true;
             need_header = false;
             index += 1;
             continue;
@@ -486,7 +485,8 @@ fn parse_one(
             // `3d2` is a normal command, not an ed command letter. A later
             // lone `.` must not select ed (GNU `first_ed_command_letter`).
             // Real ed commands are recognized below.
-            if looks_normal_body(lines, index) {
+            let body = lines[index..(index + 7).min(lines.len())].to_vec();
+            if looks_normal_body(&unindent(body, line_indent(&line.raw).0), 0) {
                 strip_cr = line_has_cr(line);
                 kind = Some(DiffKind::Normal);
                 break;
@@ -507,11 +507,6 @@ fn parse_one(
                 }
             }
         }
-        if trimmed.starts_with("diff ") {
-            saw_header = true;
-            index += 1;
-            continue;
-        }
         // Leading commentary before a real header.
         index += 1;
         if index - start > lines.len() {
@@ -519,6 +514,8 @@ fn parse_one(
         }
     }
 
+    // A git diff can end without a hunk. The line behind it is not part of it.
+    let has_hunk = kind.is_some() || ed_at.is_some();
     if kind.is_none() {
         if let Some(at) = ed_at.filter(|_| !matches!(forced, ForcedDiff::Unspecified)) {
             // `intuit_diff_type` returns ED_DIFF at EOF when an ed command was
@@ -526,14 +523,8 @@ fn parse_one(
             strip_cr = line_has_cr(&lines[at]);
             index = at;
             kind = Some(DiffKind::Ed);
-        } else if extended || git {
-            kind = Some(DiffKind::Unified);
-        } else if saw_header {
-            // Headers without a hunk are still a (empty) diff when they came
-            // from git. A bare `---` with nothing after it is garbage.
-            if !git {
-                return Ok((None, start));
-            }
+        } else if extended {
+            // A git diff without hunks can still change a mode or a name.
             kind = Some(DiffKind::Unified);
         } else {
             return Ok((None, start));
@@ -542,8 +533,22 @@ fn parse_one(
 
     let mut kind = kind.unwrap();
     let hunk_at = index;
-    let report_line = lines.get(hunk_at).map(|line| line.num).unwrap_or(1);
+    let report_line = lines.get(hunk_at).or(lines.last()).map(|line| line.num).unwrap_or(1);
     let leading = join_lines(&lines[start..hunk_at.min(lines.len())]);
+    // GNU takes the indent of the hunk header off every line that follows.
+    // shortcut: this copies all lines per diff, CRs included; share the copy if
+    // indented patches with thousands of files become slow.
+    let indent = lines.get(hunk_at).filter(|_| has_hunk).map_or(0, |line| line_indent(&line.raw).0);
+    let says_strip_cr = strip_cr && !binary;
+    let unindented;
+    let lines = if indent > 0 {
+        let source = if says_strip_cr { strip_trailing_crs(lines) } else { lines.to_vec() };
+        unindented = unindent(source, indent);
+        strip_cr = false;
+        &unindented[..]
+    } else {
+        lines
+    };
     let mut parse_error = None;
     if binary {
         strip_cr = false;
@@ -662,10 +667,11 @@ fn parse_one(
         ed_script,
         leading,
         report_line,
-        strip_cr,
+        says_strip_cr,
     );
     file.parse_error = parse_error;
     file.prereq = prereq;
+    file.indent = indent;
     file.prereq_multi = prereq_multi;
     Ok((Some(file), index))
 }
@@ -715,6 +721,7 @@ fn finish(
         report_line,
         parse_error: None,
         strip_trailing_cr,
+        indent: 0,
         prereq: None,
         prereq_multi: 0,
     }
@@ -792,6 +799,13 @@ fn strip_trailing_crs(lines: &[SrcLine]) -> Vec<SrcLine> {
             }
         })
         .collect()
+}
+
+fn unindent(mut lines: Vec<SrcLine>, indent: i64) -> Vec<SrcLine> {
+    for line in &mut lines {
+        line.raw = strip_indent_cols(&line.raw, indent).to_vec();
+    }
+    lines
 }
 
 fn push_raw(buf: &mut Vec<u8>, line: &SrcLine) {
@@ -926,6 +940,15 @@ fn parse_unified_hunk(lines: &[SrcLine], start: usize) -> Result<(Hunk, usize), 
             .ok_or_else(|| malformed(lines, start))?;
     }
 
+    if ptrn_lines == 0 && repl_lines == 0 {
+        // GNU has built the line for the new side when it notices.
+        return Err(format!(
+            "malformed patch at line {}: --- {new_first},{} ----\n",
+            lines[start].num,
+            new_first - 1
+        ));
+    }
+
     let mut body: Vec<(u8, Vec<u8>, bool)> = Vec::new();
     let mut index = start + 1;
     let mut got_old = 0i64;
@@ -962,7 +985,11 @@ fn parse_unified_hunk(lines: &[SrcLine], start: usize) -> Result<(Hunk, usize), 
             let has_text = body
                 .last()
                 .is_some_and(|last| last.1.last() == Some(&b'\n') && last.1.len() > 1);
-            if has_text {
+            // Only the last line of a side can lack its newline.
+            let side_ends = body.last().is_some_and(|(ch, _, on_old)| {
+                (*on_old && got_old == ptrn_lines) || (*ch != b'-' && got_new == repl_lines)
+            });
+            if has_text && side_ends {
                 body.last_mut().unwrap().1.pop();
                 continue;
             }
@@ -1233,11 +1260,12 @@ fn parse_normal_hunk(lines: &[SrcLine], start: usize) -> Result<(Hunk, usize), S
         index += 1;
     }
     if kind == b'c' {
-        if index >= lines.len() || !lines[index].raw.starts_with(b"-") {
-            return Err(format!(
-                "'---' expected at line {} of patch",
-                lines.get(index).map(|line| line.num).unwrap_or(0)
-            ));
+        if index >= lines.len() {
+            let num = lines.last().map(|line| line.num).unwrap_or(0);
+            return Err(format!("unexpected end of file in patch at line {num}"));
+        }
+        if !lines[index].raw.starts_with(b"-") {
+            return Err(format!("'---' expected at line {} of patch", lines[index].num));
         }
         index += 1;
     }
@@ -1315,15 +1343,22 @@ fn parse_context_hunks(lines: &[SrcLine], mut index: usize, old_stamp: i64) -> C
     let mut old_nonexistent = 0u8;
     let mut new_deleted = false;
     let mut saw = false;
+    let mut error = None;
+    let mut hunk_at = usize::MAX;
     let mut prev_prefix = 0i64;
     while index < lines.len() {
         let text = trim_indent(&line_str(&lines[index]));
         if is_star_separator(&text) {
             pending_function = star_function(&text);
             index += 1;
+            if let Err(err) = check_context_start(lines, index) {
+                error = Some(err);
+                break;
+            }
+            hunk_at = index;
             continue;
         }
-        if !looks_like_context_range(text.as_bytes()) {
+        if index != hunk_at {
             break;
         }
         match parse_context_hunk(lines, index, old_stamp, prev_prefix) {
@@ -1355,10 +1390,26 @@ fn parse_context_hunks(lines: &[SrcLine], mut index: usize, old_stamp: i64) -> C
         hunks,
         index,
         new_context,
-        error: None,
+        error,
         old_nonexistent,
         new_deleted,
     }
+}
+
+/// A row of stars starts a hunk. Without this check the rest of a damaged
+/// patch would count as text behind it, and be ignored.
+fn check_context_start(lines: &[SrcLine], index: usize) -> Result<(), String> {
+    let Some(line) = lines.get(index) else {
+        return Err("unexpected end of file in patch".to_string());
+    };
+    let text = trim_indent(&line_str(line));
+    if is_star_separator(&text) {
+        return Err(format!("unexpected end of hunk at line {}", line.num));
+    }
+    if !text.starts_with("*** ") {
+        return Err(malformed(lines, index));
+    }
+    Ok(())
 }
 
 struct BuiltContext {
@@ -1397,6 +1448,9 @@ fn parse_context_hunk(
 
     while index < lines.len() && !is_context_separator(&stripped(&lines[index], indent)) {
         let body = stripped(&lines[index], indent);
+        if body.starts_with(b"********") {
+            return Err(format!("unexpected end of hunk at line {}", lines[index].num));
+        }
         if body.starts_with(b"*") {
             return Err(format!(
                 "unexpected '***' at line {}: {}\n",
@@ -1508,6 +1562,13 @@ fn parse_context_hunk(
             if repl_could_be_missing {
                 repl_missing = true;
                 break;
+            }
+            if !body.starts_with(b"********") {
+                return Err(format!(
+                    "unexpected '***' at line {}: {}\n",
+                    lines[index].num,
+                    line_str(&lines[index])
+                ));
             }
             return Err(format!(
                 "unexpected end of hunk at line {}",
@@ -1938,10 +1999,8 @@ fn ed_command_letter(bytes: &[u8]) -> Option<u8> {
 
 fn looks_normal_body(lines: &[SrcLine], command: usize) -> bool {
     lines
-        .iter()
-        .skip(command + 1)
-        .take(6)
-        .any(|line| line.raw.starts_with(b"< ") || line.raw.starts_with(b"> "))
+        .get(command + 1)
+        .is_some_and(|line| line.raw.starts_with(b"< ") || line.raw.starts_with(b"> "))
 }
 
 fn looks_ed_body(lines: &[SrcLine], command: usize) -> bool {
@@ -1952,12 +2011,14 @@ fn looks_ed_body(lines: &[SrcLine], command: usize) -> bool {
         .any(|line| line.raw == b"." || line.raw == b".\r")
 }
 
+/// The names of a `diff --git` line. With unquoted spaces it is not clear
+/// where a name ends, so there is no name unless exactly two words follow.
 fn git_pair(bytes: &[u8]) -> Option<(String, String)> {
     let rest = bytes.strip_prefix(b"diff --git ")?;
     let (old, next) = take_name_token(rest)?;
     let rest = trim_ascii_start(next);
-    let (new, _) = take_name_token(rest)?;
-    Some((old, new))
+    let (new, next) = take_name_token(rest)?;
+    trim_ascii_start(next).is_empty().then_some((old, new))
 }
 
 fn take_name_token(bytes: &[u8]) -> Option<(String, &[u8])> {
@@ -2039,11 +2100,19 @@ fn fetch_mode(bytes: &[u8]) -> u32 {
     if n == 6 { mode } else { 0 }
 }
 
-/// Fetch a file name the way GNU `fetchname` does.
-/// `/dev/null` yields no name and an epoch timestamp.
+/// Fetch the file name of an `Index:` line the way GNU `fetchname` does when
+/// it is not asked for a time: the name is the rest of the line, blanks included.
+/// A name with a tab is not used.
 fn fetch_name(bytes: &[u8]) -> (Option<String>, String) {
-    let (name, timestr, _stamp) = fetch_name_stamp(bytes);
-    (name, timestr)
+    let bytes = trim_ascii_start(bytes);
+    if bytes.first() == Some(&b'"') {
+        let (name, timestr, _stamp) = fetch_name_stamp(bytes);
+        return (name, timestr);
+    }
+    let name = String::from_utf8_lossy(trim_newline(bytes)).into_owned();
+    let usable = !name.is_empty() && name != "/dev/null" && !name.contains('\t');
+    let name = usable.then_some(name);
+    (name, String::new())
 }
 
 fn fetch_name_stamp(bytes: &[u8]) -> (Option<String>, String, i64) {
@@ -2213,6 +2282,35 @@ fn parse_c_string(bytes: &[u8]) -> Option<(String, &[u8])> {
     None
 }
 
+impl FilePatch {
+    /// GNU `fetchname` reads no time when `-p` leaves nothing of the name, so
+    /// an epoch time there does not mean that the file is absent.
+    pub fn forget_times_of_dropped_names(&mut self, strip: i64) {
+        for (name, time, stamp, nonexistent) in [
+            (
+                &self.old_name,
+                &mut self.old_timestr,
+                &mut self.old_stamp,
+                &mut self.old_nonexistent,
+            ),
+            (
+                &self.new_name,
+                &mut self.new_timestr,
+                &mut self.new_stamp,
+                &mut self.new_nonexistent,
+            ),
+        ] {
+            if name.as_deref().is_some_and(|name| strip_name(name, strip).is_none()) {
+                time.clear();
+                *stamp = -1;
+                if !self.git {
+                    *nonexistent = (*nonexistent).min(1);
+                }
+            }
+        }
+    }
+}
+
 /// Strip leading path components the way GNU `strip_leading_slashes` does.
 pub fn strip_name(name: &str, strip: i64) -> Option<String> {
     let bytes = name.as_bytes();
@@ -2257,12 +2355,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_index_line_name_may_hold_blanks() {
+        let patch = b"Index: my file\n=====\n@@ -1 +1 @@\n-a\n+b\n";
+        let name = parse_patch(patch).unwrap().files[0].index_name.clone();
+        assert_eq!(name.as_deref(), Some("my file"));
+        assert_eq!(fetch_name(b"\n").0, None);
+        assert_eq!(fetch_name(b" /dev/null\n").0, None);
+        assert_eq!(fetch_name(b" f\tx\n").0, None);
+    }
+
+    #[test]
     fn strip_matches_gnu_components() {
         assert_eq!(strip_name("a/b/c", 1).as_deref(), Some("b/c"));
         assert_eq!(strip_name("a/b/c", -1).as_deref(), Some("c"));
         assert_eq!(strip_name("file", -1).as_deref(), Some("file"));
         assert_eq!(strip_name("file", 1), None);
         assert_eq!(strip_name("a/file", 0).as_deref(), Some("a/file"));
+    }
+
+    #[test]
+    fn indented_diffs() {
+        const DIFF: &str = "--- f\n+++ f\n@@ -1,2 +1,2 @@ x\n-a\n+b\n  c\n";
+        let plain = parse_patch(DIFF.as_bytes()).unwrap().files.remove(0);
+        assert_eq!(plain.indent, 0);
+        for (prefix, end, indent) in [("  ", "\n", 2), ("\t", "\n", 8), ("X", "\n", 1), (" ", "\r\n", 1)] {
+            let text: String = DIFF.lines().map(|line| format!("{prefix}{line}{end}")).collect();
+            let file = parse_patch(text.as_bytes()).unwrap().files.remove(0);
+            assert_eq!(file.indent, indent, "{text}");
+            assert_eq!(file.strip_trailing_cr, end == "\r\n", "{text}");
+            assert_eq!(file.hunks, plain.hunks, "{text}");
+        }
+        let normal = parse_patch(b"  1c1\n  < a\n  ---\n  > b\n").unwrap().files.remove(0);
+        assert_eq!((normal.kind, normal.hunks.len()), (DiffKind::Normal, 1));
+        assert_eq!(normal.hunks[0].text(1), b"a\n");
+        // The indent of the next diff says nothing about a diff without hunks.
+        let git = b"diff --git a/f b/f\nold mode 100644\nnew mode 100755\n  diff --git a/g b/g\n  --- a/g\n  +++ b/g\n  @@ -1 +1 @@\n  -a\n  +b\n";
+        let indents: Vec<_> = parse_patch(git).unwrap().files.iter().map(|file| file.indent).collect();
+        assert_eq!(indents, [0, 2]);
     }
 
     #[test]
@@ -2289,6 +2418,42 @@ mod tests {
         let (name, _, stamp) = fetch_name_stamp(b"/dev/null\n");
         assert!(name.is_none());
         assert_eq!(stamp, 0);
+    }
+
+    #[test]
+    fn git_names_with_spaces_are_not_guessed() {
+        let parsed = parse_patch(
+            b"diff --git a/my file b/my file\nold mode 100644\nnew mode 100755\n\
+              diff --git \"a/my file\" b/f\nold mode 100644\nnew mode 100755\n",
+        )
+        .unwrap();
+        let names = |i: usize| (parsed.files[i].old_name.as_deref(), parsed.files[i].new_name.as_deref());
+        assert_eq!(names(0), (None, None));
+        assert_eq!(names(1), (Some("a/my file"), Some("b/f")));
+    }
+
+    #[test]
+    fn git_diff_after_header_like_text() {
+        const DIFF: &str = "diff --git a/f b/f\nindex 1..2 100644\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n-a\n+b\n";
+        for text in ["+++ x\n", "Text\n--- one line\nmore\n", "Index: x\n", "diff --git a/g b/g\n"] {
+            let parsed = parse_patch_ex(format!("{text}{DIFF}").as_bytes(), true, ForcedDiff::Unspecified, false).unwrap();
+            assert_eq!(parsed.files.len(), 1, "{text}");
+            assert_eq!(parsed.files[0].old_name.as_deref(), Some("a/f"), "{text}");
+            assert_eq!(parsed.files[0].hunks.len(), 1, "{text}");
+        }
+        // Names alone change nothing.
+        let parsed = parse_patch(b"diff --git a/f b/f\n--- a/f\n+++ b/f\n").unwrap();
+        assert!(parsed.only_garbage);
+    }
+
+    #[test]
+    fn forced_format_is_for_the_first_diff() {
+        let context = "*** f\n--- f\n***************\n*** 1 ****\n! a\n--- 1 ----\n! b\n";
+        let unified = "--- g\n+++ g\n@@ -1 +1 @@\n-a\n+b\n";
+        let parsed =
+            parse_patch_ex(format!("{context}{unified}").as_bytes(), true, ForcedDiff::Context, false).unwrap();
+        let kinds: Vec<_> = parsed.files.iter().map(|file| file.kind).collect();
+        assert_eq!(kinds, [DiffKind::NewContext, DiffKind::Unified]);
     }
 
     #[test]
@@ -2495,6 +2660,60 @@ mod tests {
     fn truncated_unified_header_is_malformed_blank() {
         let input = b"--- a.txt\n+++ a.txt\n@@ -1,3 +1,3 @@\n";
         assert_eq!(parse_error_of(input), "malformed patch at line 3:  \n");
+    }
+
+    #[test]
+    fn damaged_unified_hunks_are_malformed() {
+        let error = |body: &str| {
+            let patch = format!("--- f\n+++ f\n{body}");
+            parse_patch(patch.as_bytes()).unwrap().files[0].parse_error.clone()
+        };
+        // The marker belongs behind the last line of a side.
+        let marker = "\\ No newline at end of file\n";
+        assert_eq!(
+            error(&format!("@@ -1,2 +1 @@\n-a\n{marker}-b\n+x\n")).as_deref(),
+            Some("malformed patch at line 5: \\ No newline at end of file\n")
+        );
+        assert_eq!(error(&format!("@@ -1 +1,2 @@\n-a\n{marker}+x\n+y\n{marker}")), None);
+        // A hunk has at least one line.
+        assert_eq!(
+            error("@@ -3,0 +3,0 @@\n@@ -4 +4 @@\n-d\n+x\n").as_deref(),
+            Some("malformed patch at line 3: --- 4,3 ----\n")
+        );
+    }
+
+    #[test]
+    fn stars_must_start_a_context_hunk() {
+        let error = |rest: &str| {
+            let hunk = "***************\n*** 1 ****\n! a\n--- 1 ----\n! x\n";
+            let patch = format!("*** f\n--- f\n{hunk}{rest}");
+            let parsed = parse_patch(patch.as_bytes()).unwrap();
+            assert_eq!(parsed.files[0].hunks.len(), 1);
+            parsed.files[0].parse_error.clone()
+        };
+        let second = "*** 3 ****\n! c\n--- 3 ----\n! y\n";
+        let stars = "***************\n";
+        assert_eq!(error("text\n"), None);
+        assert_eq!(
+            error(&format!("{stars}text\n{second}")).as_deref(),
+            Some("malformed patch at line 9: text\n")
+        );
+        assert_eq!(
+            error(&format!("{stars}{stars}{second}")).as_deref(),
+            Some("unexpected end of hunk at line 9")
+        );
+        assert_eq!(error(stars).as_deref(), Some("unexpected end of file in patch"));
+    }
+
+    #[test]
+    fn normal_command_needs_a_line_behind_it() {
+        let parsed = parse_patch(b"10a11\n1c1\n< a\n---\n> y\n").unwrap();
+        assert_eq!(parsed.files[0].hunks.len(), 1);
+        assert_eq!(parsed.files[0].hunks[0].old_first, 1);
+        assert_eq!(
+            parse_patch(b"1c1\n< a\n").unwrap().files[0].parse_error.as_deref(),
+            Some("unexpected end of file in patch at line 2")
+        );
     }
 
     /// GNU 2.8.1: a normal change that never reaches `> ` names that line.
