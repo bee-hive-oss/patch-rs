@@ -5,7 +5,7 @@ body:
     id: goal
     attributes:
       label: Goal
-      description: One concrete outcome this ticket delivers, plus what not to invent. Name the exact existing symbol names or file:line entrypoints it touches, the concrete behavior before and after, and the edge cases. Do not write a vague high-level summary. When wiring a stricter gate into a shared entrypoint, name the existing callers or tests it affects, and check cross-module visibility (`pub(crate)` or `pub`) and strict compiler or lint warnings (`-D warnings`).
+      description: "One concrete outcome this ticket delivers, plus what not to invent. Name the exact existing symbol names or file:line entrypoints it touches, the concrete behavior before and after, and the edge cases. Do not write a vague high-level summary. When wiring a stricter gate into a shared entrypoint, name the existing callers or tests it affects, and check cross-module visibility (`pub(crate)` or `pub`) and strict compiler or lint warnings (`-D warnings`). When the ticket adds a new test file, the Goal must include a Test proof: block. Put Test proof: on its own line, followed by four labeled lines in this order: Why:, Current tests:, Better because:, Proof:. End the block with exactly one Answer: line stating the conclusion in one sentence. Current tests: names the existing test paths that come closest, separated by commas, or exactly None cover this."
       placeholder: |
         Change `parse_header` in `src/parser.rs:42` so a header line with no colon returns `Err(ParseError::MissingColon)` instead of panicking. Blank lines and comment lines stay skipped. Do not change the public `parse` signature.
     validations:
@@ -15,7 +15,7 @@ body:
     id: allowed_files
     attributes:
       label: Allowed files
-      description: Exact files or globs the PR may touch, one backticked path per line. Include every coupled companion file named by a [[coupled]] rule in repo-index.toml.
+      description: "Exact files or globs the PR may touch, one backticked path per line. Include every coupled companion file named by a [[coupled]] rule in repo-index.toml. Outside contributors may not list protected files. See CONTRIBUTING.md for the list of protected files. Outside tickets and pull requests may add new tests through the Test proof: block. Existing tests can never be edited or deleted by outside contributors. This applies to every test already on main. An outside pull request that edits or deletes an existing test always fails. There is no label or maintainer approval that allows such a change. If you think an existing test is wrong, open a separate ticket titled \"Report a test that needs to change\", write None here, and put in Goal: the test's file path and test name, why you think the test is wrong, and your evidence (a failing case, command output, or a spec reference). Do not include edited test code. Maintainers review the report and make any test change themselves."
       placeholder: |
         - src/example.ts
         - src/example.test.ts
