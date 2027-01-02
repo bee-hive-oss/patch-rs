@@ -78,7 +78,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 -I - <<'PY'
-          import json, os, re, subprocess, sys, urllib.request
+          import json, os, re, subprocess, sys, tomllib, urllib.request
           from pathlib import Path
 
           IDEA_LABEL = "idea-or-bug"
@@ -146,6 +146,8 @@ jobs:
           body = json.loads(os.environ.get("FORMAT_BODY", "null"))
           paths = main_paths()
           problems: list[str] = []
+          linked_issue: dict | None = None
+          changed_files: set[str] = set()
 
           if mode == "issue":
               labels = label_names(json.loads(os.environ.get("FORMAT_LABELS") or "[]"))
@@ -154,56 +156,130 @@ jobs:
           else:
               repo = os.environ["GITHUB_REPOSITORY"]
               pr_n = int(os.environ["PR_NUMBER"])
+              page = 1
+              while True:
+                  batch = api_json(
+                      f"https://api.github.com/repos/{repo}/pulls/{pr_n}/files"
+                      f"?per_page=100&page={page}"
+                  )
+                  if not batch:
+                      break
+                  for row in batch:
+                      changed_files.add(row["filename"])
+                      prev = row.get("previous_filename")
+                      if prev:
+                          changed_files.add(prev)
+                  if len(batch) < 100:
+                      break
+                  page += 1
               issue_n = format_check.parse_closes_issue(body or "")
               if issue_n is None:
                   problems = format_check.pr_format_problems(
                       body,
                       None,
                       None,
-                      set(),
+                      changed_files,
                       paths,
                       issue_imported=True,
                       issue_is_idea_or_bug=False,
                   )
               else:
-                  issue = api_json(f"https://api.github.com/repos/{repo}/issues/{issue_n}")
-                  ilabels = label_names(issue.get("labels"))
-                  ibody = issue.get("body")
+                  linked_issue = api_json(f"https://api.github.com/repos/{repo}/issues/{issue_n}")
+                  ilabels = label_names(linked_issue.get("labels"))
+                  ibody = linked_issue.get("body")
                   idea = idea_or_bug(ilabels, ibody)
-                  changed: set[str] = set()
-                  page = 1
-                  while True:
-                      batch = api_json(
-                          f"https://api.github.com/repos/{repo}/pulls/{pr_n}/files"
-                          f"?per_page=100&page={page}"
-                      )
-                      if not batch:
-                          break
-                      for row in batch:
-                          changed.add(row["filename"])
-                          prev = row.get("previous_filename")
-                          if prev:
-                              changed.add(prev)
-                      if len(batch) < 100:
-                          break
-                      page += 1
                   problems = format_check.pr_format_problems(
                       body,
-                      issue.get("title"),
+                      linked_issue.get("title"),
                       ibody,
-                      changed,
+                      changed_files,
                       paths,
                       issue_imported=True,
                       issue_is_idea_or_bug=idea,
                   )
 
-          if not problems:
+          protected_failures: list[str] = []
+          test_failures: list[str] = []
+          bouncer = base / ".github" / "outside_bouncer.py"
+          if bouncer.is_file():
+              import outside_bouncer  # noqa: E402
+
+              def repo_extra_protected() -> list[str]:
+                  idx = base / "repo-index.toml"
+                  if not idx.is_file():
+                      return []
+                  with open(idx, "rb") as fh:
+                      data = tomllib.load(fh)
+                  pub = data.get("publish") or {}
+                  raw = pub.get("outside_protected_paths") or []
+                  return [str(x) for x in raw] if isinstance(raw, list) else []
+
+              policy = outside_bouncer.builtin_screen_protected(repo_extra_protected())
+
+              def add_protected_hits(candidates: list[str]) -> None:
+                  hits = outside_bouncer.protected_hits(candidates, policy)
+                  for hit in hits:
+                      prots = outside_bouncer._matching_protected_for_entry(hit, policy)
+                      listed = prots[0] if prots else hit
+                      protected_failures.append(
+                          f"Protected entry `{listed}` is hit by `{hit}`."
+                      )
+
+              if mode == "issue":
+                  labels = label_names(json.loads(os.environ.get("FORMAT_LABELS") or "[]"))
+                  if not idea_or_bug(labels, body):
+                      allowed = format_check.parse_allowed_paths(body or "")
+                      if allowed:
+                          add_protected_hits(allowed)
+                          for hit in outside_bouncer.existing_test_paths_in_allowed(allowed, paths):
+                              test_failures.append(
+                                  f"Existing test `{hit}` is listed in Allowed files."
+                              )
+                          if outside_bouncer.new_test_paths_in_allowed(allowed, paths):
+                              for prob in outside_bouncer.test_proof_problems(body, paths):
+                                  test_failures.append(prob)
+              else:
+                  if linked_issue is not None:
+                      ibody = linked_issue.get("body")
+                      if not idea_or_bug(label_names(linked_issue.get("labels")), ibody):
+                          allowed = format_check.parse_allowed_paths(ibody or "")
+                          if allowed:
+                              add_protected_hits(allowed)
+                              if outside_bouncer.new_test_paths_in_allowed(allowed, paths):
+                                  for prob in outside_bouncer.test_proof_problems(ibody or "", paths):
+                                      test_failures.append(prob)
+                  if changed_files:
+                      add_protected_hits(sorted(changed_files))
+                      for hit in sorted(changed_files):
+                          if outside_bouncer.is_test_path(hit) and hit in paths:
+                              test_failures.append(
+                                  f"Existing test `{hit}` is modified in this pull request."
+                              )
+
+          failed = bool(problems or protected_failures or test_failures)
+          if not failed:
               note("### Format check\n\nPassed.")
+              if bouncer.is_file():
+                  note("### Protected files check\n\nPassed.")
+                  note("### Test policy check\n\nPassed.")
               sys.exit(0)
 
-          text = format_check.format_comment(problems)
-          note("### Format check\n\nFailed.\n\n" + text)
-          print(text, file=sys.stderr)
+          if problems:
+              text = format_check.format_comment(problems)
+              note("### Format check\n\nFailed.\n\n" + text)
+              print(text, file=sys.stderr)
+          if protected_failures:
+              block = "### Protected files check\n\nFailed.\n\n" + "\n".join(
+                  f"- {line}" for line in protected_failures
+              )
+              note(block)
+              print(block, file=sys.stderr)
+          if test_failures:
+              block = "### Test policy check\n\nFailed.\n\n" + "\n".join(
+                  f"- {line}" for line in test_failures
+              )
+              note(block)
+              print(block, file=sys.stderr)
           sys.exit(1)
           PY
 
