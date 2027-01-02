@@ -2318,6 +2318,7 @@ fn tz_is_utc() -> bool {
 /// Parse a unified or context header time. A numeric zone is absolute.
 /// A zone-less time is UTC when `--set-utc` is set or `TZ` is UTC.
 fn header_time(timestr: &str, assume_utc: bool) -> Option<(i64, u32)> {
+    let timestr = diff::iso_time(timestr);
     let bytes = timestr.trim_start_matches([' ', '\t']).as_bytes();
     if bytes.len() < 19 {
         return None;

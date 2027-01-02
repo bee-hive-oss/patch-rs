@@ -4,6 +4,7 @@
 //! the old lines, a `=` separator, the new lines, and a `^` stopper.
 
 use crate::cli::ForcedDiff;
+use std::borrow::Cow;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DiffKind {
@@ -2054,7 +2055,8 @@ fn fetch_name_stamp(bytes: &[u8]) -> (Option<String>, String, i64) {
                 return (None, String::new(), 0);
             }
             let timestr = String::from_utf8_lossy(trim_newline(rest)).into_owned();
-            return (Some(name), timestr, -1);
+            let stamp = if epoch_window(&timestr) { 0 } else { -1 };
+            return (Some(name), timestr, stamp);
         }
         return (None, String::new(), -1);
     }
@@ -2083,7 +2085,24 @@ fn fetch_name_stamp(bytes: &[u8]) -> (Option<String>, String, i64) {
     (Some(name), timestr, stamp)
 }
 
+/// `diff -c` writes `Thu Jan  1 00:00:00 1970` in the C locale. Rewrite that
+/// as `1970-01-01 00:00:00`; any other text is returned as it is.
+pub(crate) fn iso_time(timestr: &str) -> Cow<'_, str> {
+    const MONTHS: &str = "JanFebMarAprMayJunJulAugSepOctNovDec";
+    let words: Vec<&str> = timestr.split_ascii_whitespace().collect();
+    if let [_, month, day, time, year] = words.as_slice()
+        && month.len() == 3
+        && let Some(at) = MONTHS.find(month)
+        && at % 3 == 0
+    {
+        let month = at / 3 + 1;
+        return format!("{year}-{month:02}-{day:0>2} {time}").into();
+    }
+    timestr.into()
+}
+
 fn epoch_window(timestr: &str) -> bool {
+    let timestr = iso_time(timestr);
     let bytes = timestr.trim_start_matches([' ', '\t']).as_bytes();
     if bytes.len() < 19 {
         return false;
@@ -2282,6 +2301,26 @@ mod tests {
     fn c_string_filename_unquotes_tab() {
         let (name, _) = fetch_name(br#""\t \040""#);
         assert_eq!(name.as_deref(), Some("\t  "));
+    }
+
+    #[test]
+    fn epoch_is_seen_in_quoted_and_c_locale_headers() {
+        for header in [
+            "\"a/k l\"\t1970-01-01 00:00:00.000000000 +0000\n",
+            "a/f\tThu Jan  1 00:00:00 1970\n",
+        ] {
+            assert_eq!(fetch_name_stamp(header.as_bytes()).2, 0, "{header}");
+        }
+        for header in [
+            "\"a/k l\"\t2026-12-30 00:00:00 +0000\n",
+            "a/f\tWed Dec 30 00:00:00 2026\n",
+            "a/f\tThu Foo  1 00:00:00 1970\n",
+            // GNU does not read a zone after the year.
+            "a/f\tThu Jan  1 00:00:00 1970 +0000\n",
+        ] {
+            assert_eq!(fetch_name_stamp(header.as_bytes()).2, -1, "{header}");
+        }
+        assert_eq!(iso_time("\tTue May  5 10:20:30 2020"), "2020-05-05 10:20:30");
     }
 
     #[test]
