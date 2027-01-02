@@ -464,8 +464,12 @@ pub fn apply_hunk(
 }
 
 /// Copy any input lines not yet consumed.
+///
+/// A merged hunk past the end of the file leaves `frozen` above the input,
+/// which is not a misordered hunk.
 pub fn spew_rest(lines: &[Vec<u8>], output: &mut Vec<u8>, frozen: &mut i64) -> bool {
-    apply_tail(lines, output, frozen, lines.len() as i64)
+    let last = lines.len() as i64;
+    *frozen >= last || apply_tail(lines, output, frozen, last)
 }
 
 fn apply_tail(lines: &[Vec<u8>], output: &mut Vec<u8>, frozen: &mut i64, last: i64) -> bool {

@@ -1378,8 +1378,10 @@ impl Engine<'_> {
                 *cursor.mismatch = true;
             }
             let mut where_line = found;
+            // `--merge` reports "already applied" per hunk and never asks.
             if index == 0
                 && where_line.is_none()
+                && !self.opt.merge
                 && !self.opt.force
                 && !*cursor.apply_anyway
                 && *cursor.reverse == cursor.cli_reverse
@@ -3238,6 +3240,34 @@ Hunk #1 FAILED at 1.
         assert_eq!(status, 0, "{output}");
         assert_eq!(output, "patching file f\npatching file f\n");
         assert_eq!(fs::read(root.join("f")).unwrap(), b"3\n");
+    }
+
+    #[test]
+    fn merge_does_not_ask_about_an_applied_patch() {
+        let _lock = cwd_lock().lock().unwrap_or_else(|err| err.into_inner());
+        let root = std::env::temp_dir().join(format!("patch-rs-merge-again-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let _tmp = TmpGuard(root.clone());
+        let original = std::env::current_dir().unwrap();
+        let _cwd = CwdGuard(original);
+        std::env::set_current_dir(&root).unwrap();
+
+        fs::write("f", "1\nnew\n3\n").unwrap();
+        let patch = root.join("d.diff");
+        fs::write(&patch, "--- f\n+++ f\n@@ -1,3 +1,3 @@\n 1\n-old\n+new\n 3\n").unwrap();
+        let (status, output) = apply_in_dir(&patch, &["--merge"]);
+        assert_eq!(output, "patching file f\nHunk #1 already applied at 2.\n");
+        assert_eq!(status, 0);
+        assert_eq!(fs::read("f").unwrap(), b"1\nnew\n3\n");
+        assert!(!Path::new("f.rej").exists());
+
+        // The second hunk lies past the end of the file.
+        fs::write(&patch, "--- f\n+++ f\n@@ -2 +2 @@\n-new\n+x\n@@ -9 +8,0 @@\n-9\n").unwrap();
+        let (status, output) = apply_in_dir(&patch, &["--merge"]);
+        assert_eq!(output, "patching file f\nHunk #2 already applied at 10.\n");
+        assert_eq!(status, 0);
+        assert_eq!(fs::read("f").unwrap(), b"1\nx\n3\n");
     }
 
     #[test]
