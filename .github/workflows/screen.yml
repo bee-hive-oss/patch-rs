@@ -1,14 +1,17 @@
 name: Screen
 
-# One shared screening workflow for every mirrored public repo. It runs only for pull requests
-# whose head is a fork, on GitHub-hosted runners, with a read-only token and without any secret. It builds
-# the repo's own Containerfile and runs the declared [tests] command inside it with no network,
-# as a non-root user, with the checkout mounted read-only. It is a pre-filter only: it never posts
-# a Forgejo status, never satisfies private-side merge requirements and never merges anything.
+# One shared screening workflow for every mirrored public repo. Fork pull requests also get a short
+# v2 format check that always runs checker code from the base branch. Screening runs only for fork
+# heads on GitHub-hosted runners, with a read-only token and without any secret. It builds the repo's
+# own Containerfile and runs the declared [tests] command inside it with no network, as a non-root user,
+# with the checkout mounted read-only. It is a pre-filter only: it never posts a Forgejo status, never
+# satisfies private-side merge requirements and never merges anything.
 
 "on":
   pull_request:
-    types: [opened, synchronize, reopened, labeled]
+    types: [opened, synchronize, reopened, labeled, edited]
+  issues:
+    types: [opened, edited]
   workflow_dispatch:
     inputs:
       pr_number:
@@ -23,31 +26,199 @@ name: Screen
 run-name: >-
   ${{ github.event_name == 'workflow_dispatch'
       && format('Screen dispatch PR {0} head {1}', inputs.pr_number, inputs.head_sha)
+      || github.event_name == 'issues' && format('Format issue {0}', github.event.issue.number)
       || github.event.pull_request.title }}
 
 permissions:
   contents: read
+  issues: read
+  pull-requests: read
 
 concurrency:
   group: >-
-    screen-${{
-      github.event_name == 'workflow_dispatch' && inputs.pr_number || github.event.pull_request.number
-    }}${{
-      (github.event_name == 'pull_request' && github.event.action == 'labeled'
-        && github.event.label.name != 'ok-to-test') && '-skipped-label' || ''
+    ${{ github.event_name == 'issues' && format('format-issue-{0}', github.event.issue.number)
+      || format('screen-{0}',
+          github.event_name == 'workflow_dispatch' && inputs.pr_number
+            || github.event.pull_request.number) }}${{
+      github.event_name == 'pull_request'
+      && github.event.action == 'labeled'
+      && github.event.label.name != 'ok-to-test' && '-skipped-label' || ''
     }}
   cancel-in-progress: false
 
 jobs:
+  format:
+    if: >-
+      github.event_name == 'issues' ||
+      (github.event_name == 'pull_request' &&
+       contains(fromJSON('["opened","synchronize","reopened","edited"]'), github.event.action))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check out the base branch checker
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          path: base
+          persist-credentials: false
+
+      - name: Run the v2 format check
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          FORMAT_MODE: ${{ github.event_name == 'issues' && 'issue' || 'pr' }}
+          FORMAT_TITLE: >-
+            ${{ github.event_name == 'issues' && toJSON(github.event.issue.title) || 'null' }}
+          FORMAT_BODY: >-
+            ${{ github.event_name == 'issues' && toJSON(github.event.issue.body)
+                || toJSON(github.event.pull_request.body) }}
+          FORMAT_LABELS: >-
+            ${{ github.event_name == 'issues' && toJSON(github.event.issue.labels) || '[]' }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          python3 -I - <<'PY'
+          import json, os, re, subprocess, sys, urllib.request
+          from pathlib import Path
+
+          IDEA_LABEL = "idea-or-bug"
+          IDEA_HEADINGS = (
+              "Is this an idea or a bug?",
+              "What happened or what would you like?",
+              "What did you expect?",
+          )
+
+          base = Path("base")
+          checker = base / ".github" / "format_check.py"
+          summary = os.environ.get("GITHUB_STEP_SUMMARY", "")
+
+          def note(msg: str) -> None:
+              print(msg)
+              if summary:
+                  with open(summary, "a", encoding="utf-8") as f:
+                      f.write(msg + "\n")
+
+          if not checker.is_file():
+              note(
+                  "### Format check\n\n"
+                  "Base branch has no `.github/format_check.py` yet. "
+                  "Import still runs the full format check on reconcile."
+              )
+              sys.exit(0)
+
+          sys.path.insert(0, str(base / ".github"))
+          import format_check  # noqa: E402
+
+          def main_paths() -> set[str]:
+              out = subprocess.run(
+                  ["git", "-C", str(base), "ls-tree", "-r", "--name-only", "HEAD"],
+                  capture_output=True,
+                  text=True,
+                  check=True,
+              )
+              return {line for line in out.stdout.splitlines() if line}
+
+          def idea_or_bug(labels: list[str], body: str | None) -> bool:
+              if IDEA_LABEL in labels:
+                  return True
+              found = {m.group(1).strip() for m in re.finditer(r"^###\s+(.+?)\s*$", body or "", re.M)}
+              return all(h in found for h in IDEA_HEADINGS)
+
+          def api_json(url: str):
+              tok = os.environ["GITHUB_TOKEN"]
+              req = urllib.request.Request(
+                  url,
+                  headers={
+                      "Authorization": f"Bearer {tok}",
+                      "Accept": "application/vnd.github+json",
+                  },
+              )
+              with urllib.request.urlopen(req, timeout=60) as resp:
+                  return json.load(resp)
+
+          def label_names(raw) -> list[str]:
+              if not isinstance(raw, list):
+                  return []
+              return [x.get("name", "") for x in raw if isinstance(x, dict)]
+
+          mode = os.environ["FORMAT_MODE"]
+          title = json.loads(os.environ.get("FORMAT_TITLE") or "null")
+          body = json.loads(os.environ.get("FORMAT_BODY", "null"))
+          paths = main_paths()
+          problems: list[str] = []
+
+          if mode == "issue":
+              labels = label_names(json.loads(os.environ.get("FORMAT_LABELS") or "[]"))
+              if not idea_or_bug(labels, body):
+                  problems = format_check.issue_format_problems(title, body, paths)
+          else:
+              repo = os.environ["GITHUB_REPOSITORY"]
+              pr_n = int(os.environ["PR_NUMBER"])
+              issue_n = format_check.parse_closes_issue(body or "")
+              if issue_n is None:
+                  problems = format_check.pr_format_problems(
+                      body,
+                      None,
+                      None,
+                      set(),
+                      paths,
+                      issue_imported=True,
+                      issue_is_idea_or_bug=False,
+                  )
+              else:
+                  issue = api_json(f"https://api.github.com/repos/{repo}/issues/{issue_n}")
+                  ilabels = label_names(issue.get("labels"))
+                  ibody = issue.get("body")
+                  idea = idea_or_bug(ilabels, ibody)
+                  changed: set[str] = set()
+                  page = 1
+                  while True:
+                      batch = api_json(
+                          f"https://api.github.com/repos/{repo}/pulls/{pr_n}/files"
+                          f"?per_page=100&page={page}"
+                      )
+                      if not batch:
+                          break
+                      for row in batch:
+                          changed.add(row["filename"])
+                          prev = row.get("previous_filename")
+                          if prev:
+                              changed.add(prev)
+                      if len(batch) < 100:
+                          break
+                      page += 1
+                  problems = format_check.pr_format_problems(
+                      body,
+                      issue.get("title"),
+                      ibody,
+                      changed,
+                      paths,
+                      issue_imported=True,
+                      issue_is_idea_or_bug=idea,
+                  )
+
+          if not problems:
+              note("### Format check\n\nPassed.")
+              sys.exit(0)
+
+          text = format_check.format_comment(problems)
+          note("### Format check\n\nFailed.\n\n" + text)
+          print(text, file=sys.stderr)
+          sys.exit(1)
+          PY
+
   screen:
     if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (github.event.pull_request.head.repo.full_name != github.repository &&
-       (github.event.action != 'labeled' || github.event.label.name == 'ok-to-test'))
+      github.event_name != 'issues' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event.pull_request.head.repo.full_name != github.repository &&
+        (github.event.action != 'labeled' || github.event.label.name == 'ok-to-test')))
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
-      HEAD_SHA: ${{ github.event_name == 'workflow_dispatch' && inputs.head_sha || github.event.pull_request.head.sha }}
+      HEAD_SHA: >-
+        ${{ github.event_name == 'workflow_dispatch' && inputs.head_sha
+            || github.event.pull_request.head.sha }}
     steps:
       - name: Check the dispatched inputs
         if: github.event_name == 'workflow_dispatch'
@@ -63,7 +234,9 @@ jobs:
       - name: Check out the pull request head
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.head_sha || github.event.pull_request.head.sha }}
+          ref: >-
+            ${{ github.event_name == 'workflow_dispatch' && inputs.head_sha
+                || github.event.pull_request.head.sha }}
           persist-credentials: false
 
       - name: Read the declared test command
