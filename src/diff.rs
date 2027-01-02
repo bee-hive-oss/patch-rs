@@ -1227,7 +1227,7 @@ fn parse_normal_hunk(lines: &[SrcLine], start: usize) -> Result<(Hunk, usize), S
             text.push(b'\n');
         }
         if n + 1 == ptrn_lines {
-            drop_incomplete(&mut text, lines, index);
+            index += drop_incomplete(&mut text, lines, index);
         }
         old_lines.push(text);
         index += 1;
@@ -1259,7 +1259,7 @@ fn parse_normal_hunk(lines: &[SrcLine], start: usize) -> Result<(Hunk, usize), S
             text.push(b'\n');
         }
         if n + 1 == repl_lines {
-            drop_incomplete(&mut text, lines, index);
+            index += drop_incomplete(&mut text, lines, index);
         }
         new_lines.push(text);
         index += 1;
@@ -1297,15 +1297,19 @@ fn parse_normal_hunk(lines: &[SrcLine], start: usize) -> Result<(Hunk, usize), S
     ))
 }
 
-fn drop_incomplete(text: &mut Vec<u8>, lines: &[SrcLine], index: usize) {
+/// Apply a "\ No newline" marker that follows `lines[index]` to `text`.
+/// Returns how many marker lines were used, 0 or 1.
+fn drop_incomplete(text: &mut Vec<u8>, lines: &[SrcLine], index: usize) -> usize {
     let Some(next) = lines.get(index + 1) else {
-        return;
+        return 0;
     };
     // GNU 2.8.1 uses 3 < chars_read: the two-character prefix plus text
     // besides the newline. An empty "< " / "> " line keeps its newline.
     if next.raw.first() == Some(&b'\\') && text.last() == Some(&b'\n') && text.len() > 1 {
         text.pop();
+        return 1;
     }
+    0
 }
 
 fn parse_context_hunks(lines: &[SrcLine], mut index: usize, old_stamp: i64) -> ContextParse {
@@ -1415,7 +1419,13 @@ fn parse_context_hunk(
             stars,
         };
         match take_context_line(&lines[index], &body, side)? {
-            Take::Line(line) => slots.push(Some(line)),
+            Take::Line(mut line) => {
+                // GNU looks for the marker only after the last old line.
+                if slots.len() as i64 == ptrn_lines {
+                    index += drop_incomplete(&mut line.text, lines, index);
+                }
+                slots.push(Some(line));
+            }
             Take::Missing => break,
         }
         index += 1;
@@ -1504,6 +1514,17 @@ fn parse_context_hunk(
             return Err("unexpected end of file in patch".to_string());
         }
         let body = stripped(&lines[index], indent);
+        if is_context_separator(&body) {
+            if repl_could_be_missing {
+                repl_missing = true;
+                break;
+            }
+            return Err(format!(
+                "duplicate '---' at line {}; check line numbers at line {}",
+                lines[index].num,
+                hunk_beg + repl_beginning as i64
+            ));
+        }
         if body.starts_with(b"********") || body.starts_with(b"*** ") {
             if repl_could_be_missing {
                 repl_missing = true;
@@ -1525,9 +1546,12 @@ fn parse_context_hunk(
             stars,
         };
         match take_context_line(&lines[index], &body, side)? {
-            Take::Line(line) => {
-                slots.push(Some(line));
+            Take::Line(mut line) => {
                 got += 1;
+                if got == repl_lines {
+                    index += drop_incomplete(&mut line.text, lines, index);
+                }
+                slots.push(Some(line));
                 index += 1;
             }
             Take::Missing => {
@@ -1566,7 +1590,8 @@ fn parse_context_hunk(
     } else {
         repl_prefix
     };
-    let suffix = if ptrn_suffix >= 0 && ptrn_suffix < context {
+    // An omitted replacement has no context of its own to compare with.
+    let suffix = if repl_missing || (ptrn_suffix >= 0 && ptrn_suffix < context) {
         ptrn_suffix
     } else {
         context
@@ -2308,6 +2333,47 @@ mod tests {
         let ed = parse_patch(b"1c\nnew\n.\n").unwrap();
         assert_eq!(ed.files[0].kind, DiffKind::Ed);
         assert_eq!(ed.files[0].ed_script, b"1c\nnew\n.\n");
+    }
+
+    #[test]
+    fn context_delete_keeps_its_suffix_context() {
+        // `diff -c` omits the new lines when a hunk only deletes.
+        let parsed = parse_patch(
+            b"*** f\n--- f\n***************\n*** 7,11 ****\n  7\n  8\n- 9\n  10\n  11\n--- 7,10 ----\n",
+        )
+        .unwrap();
+        assert_eq!(parsed.files[0].parse_error, None);
+        let hunk = &parsed.files[0].hunks[0];
+        assert_eq!((hunk.prefix_context, hunk.suffix_context), (2, 2));
+    }
+
+    #[test]
+    fn next_header_is_not_a_context_line() {
+        let parsed =
+            parse_patch(b"*** f\n--- f\n***************\n*** 0 ****\n--- 1,2 ----\n+ a\n--- g\n")
+                .unwrap();
+        assert_eq!(
+            parsed.files[0].parse_error.as_deref(),
+            Some("duplicate '---' at line 7; check line numbers at line 5")
+        );
+    }
+
+    #[test]
+    fn no_newline_marker_in_context_and_normal_diffs() {
+        const MARK: &str = "\\ No newline at end of file\n";
+        for (patch, old, new) in [
+            (format!("*** f\n--- f\n***************\n*** 1 ****\n! a\n{MARK}--- 1 ----\n! b\n"), "a", "b\n"),
+            (format!("*** f\n--- f\n***************\n*** 1 ****\n! a\n--- 1 ----\n! b\n{MARK}"), "a\n", "b"),
+            (format!("1c1\n< a\n{MARK}---\n> b\n"), "a", "b\n"),
+            (format!("1c1\n< a\n---\n> b\n{MARK}"), "a\n", "b"),
+            (format!("1c1\n< a\n{MARK}---\n> b\n{MARK}"), "a", "b"),
+        ] {
+            let parsed = parse_patch(patch.as_bytes()).unwrap();
+            assert_eq!(parsed.files[0].parse_error, None, "{patch}");
+            let hunk = &parsed.files[0].hunks[0];
+            assert_eq!(hunk.text(1), old.as_bytes(), "{patch}");
+            assert_eq!(hunk.text(3), new.as_bytes(), "{patch}");
+        }
     }
 
     #[test]
